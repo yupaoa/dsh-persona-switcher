@@ -84,8 +84,10 @@ const roleFile = (id, persona, name = id) =>
 /** A stand-in for the plugin host surface `apply()` drives. */
 const fakeHost = (liveAgents = []) => {
   const listeners = new Map()
+  const commands = []
   const app = {
     listeners,
+    commands,
     warns: [],
     infos: [],
     ctx: {
@@ -103,6 +105,13 @@ const fakeHost = (liveAgents = []) => {
       },
       effect(run) {
         const value = run()
+        // A cordis generator effect (`ctx.effect(function* () { yield ... })`) is
+        // driven once: registering the `/role` command happens in the first step,
+        // and a guard that only called `run()` never reached it.
+        if (value !== null && typeof value === 'object' && typeof value.next === 'function') {
+          let step = value.next()
+          while (step.done !== true) step = value.next(step.value)
+        }
         return () => {
           if (typeof value === 'function') value()
         }
@@ -110,7 +119,16 @@ const fakeHost = (liveAgents = []) => {
       inject(names, run) {
         if (names.includes('agents')) run({ agents: { list: () => liveAgents } })
       },
-      commands: { register: () => () => {}, view: () => new Map(), execute: async () => ({ kind: 'text', text: '' }) },
+      commands: {
+        register: (spec) => {
+          // Kept, not dropped: `/role <id>` is the only way a person's pick reaches
+          // the store, so the guard has to be able to run it.
+          commands.push(spec)
+          return () => {}
+        },
+        view: () => new Map(),
+        execute: async () => ({ kind: 'text', text: '' })
+      },
       systemPrompt: { section: () => () => {} },
       tools: { register: () => () => {} }
     }
@@ -161,7 +179,7 @@ const scopedPrompt = () => {
   }
 }
 
-/** A stand-in for one root agent whose session log holds `seq` events. */
+/** A stand-in for one root agent. `seq` is the announcement's record count. */
 const fakeAgent = (sessionId, { seq } = {}) => {
   const prompt = scopedPrompt()
   return {
@@ -170,6 +188,32 @@ const fakeAgent = (sessionId, { seq } = {}) => {
     prompt,
     ctx: { get: (name) => (name === 'systemPrompt' ? prompt : undefined) }
   }
+}
+
+/**
+ * The records a session holds the moment it is created, measured on a real profile:
+ * the header plus a permission preset, a sandbox mode and an approval policy. A
+ * session with these and nothing else has never been spoken in.
+ */
+const CREATION_LOG = [
+  '{"type":"session"}',
+  '{"type":"permission/preset"}',
+  '{"type":"sandbox/mode"}',
+  '{"type":"approval/policy"}'
+]
+
+/**
+ * Write a session's log the way the store does, so a check can drive a seam against
+ * the evidence the plugin actually reads instead of a sequence number.
+ * @param dir - the scenario's DSH home.
+ * @param id - the session id.
+ * @param lines - the records to write; the creation records by default.
+ */
+const writeSessionLog = async (dir, id, lines = CREATION_LOG) => {
+  const { zstdCompressSync } = await import('node:zlib')
+  const sessionDir = join(dir, 'sessions', '--D-work--', id)
+  await mkdir(sessionDir, { recursive: true })
+  await writeFile(join(sessionDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines.join('\n') + '\n')))
 }
 
 /** Ask the row's own `GET /session` (or `/revision`) route. */
@@ -315,12 +359,14 @@ await check('a blank session opened under an old default takes the current one',
   // blank case outranks its own memory and its own binding.
   let live = ROLE_ID
   const liveAgents = []
-  const { app, stateFile } = await scenario({
+  const { app, surface, stateFile, dir } = await scenario({
     seed: { 'session-blank-agent': ROLE_ID },
     config: { defaultRole: { get: () => live } },
     liveAgents
   })
-  const agent = fakeAgent('session-blank-agent', { seq: 1 })
+  // An empty session on disk is its four creation records, nothing more.
+  await writeSessionLog(dir, 'session-blank-agent')
+  const agent = fakeAgent('session-blank-agent', { seq: CREATION_LOG.length })
   liveAgents.push(agent)
   await app.fire('agent/created', { agent })
   live = PLAIN_ID
@@ -365,42 +411,54 @@ await check('opening an empty session marks its role as inherited, not chosen', 
   // before any agent exists. The marker is what lets the route answer the current
   // default for a session whose memory still holds the default of the day — while
   // leaving that stored role exactly where it is.
-  const { app, surface, stateFile } = await scenario({
+  const { app, surface, stateFile, dir } = await scenario({
     seed: { 'session-inherited': ROLE_ID },
     config: { defaultRole: PLAIN_ID }
   })
-  await app.fire('session/created', { id: 'session-inherited', seq: 1 })
+  // A session that was just created holds four records, not one: the marker has to be
+  // decided by those records and not by the announcement's sequence number.
+  await writeSessionLog(dir, 'session-inherited')
+  await app.fire('session/created', { id: 'session-inherited', seq: CREATION_LOG.length })
   await settle(async () => (await readMemory(stateFile)).isBlank('session-inherited'), 'the empty-session marker')
   const answer = await askSession(surface, 'session-inherited')
   assert.equal(answer.liveRoleId, PLAIN_ID, 'an empty session follows the default in force')
   const memory = await readMemory(stateFile)
-  assert.equal(memory.get('session-inherited'), ROLE_ID, 'and its stored role is left untouched')
+  // The entry is an inheritance, so the sweep is allowed to move its role onto the
+  // default; what must never happen is the marker turning into a decision.
+  assert.equal(memory.isChosen('session-inherited'), false, 'and nobody chose it')
+  assert.equal(memory.isBlank('session-inherited'), true, 'so it stays an inheritance')
 })
 
 await check('a session that has spoken is never marked as empty', async () => {
-  const { app, surface, stateFile } = await scenario({
+  const { app, surface, stateFile, dir } = await scenario({
     seed: { 'session-used': ROLE_ID },
     config: { defaultRole: PLAIN_ID }
   })
-  await app.fire('session/created', { id: 'session-used', seq: 40 })
+  await writeSessionLog(dir, 'session-used', [...CREATION_LOG, '{"type":"user/message"}', '{"type":"assistant/message"}'])
+  await app.fire('session/created', { id: 'session-used', seq: 6 })
   await new Promise((resolve) => setTimeout(resolve, 60))
   assert.equal((await readMemory(stateFile)).isBlank('session-used'), false, 'a spoken session keeps its own role')
   assert.equal((await askSession(surface, 'session-used')).liveRoleId, ROLE_ID, 'and answers with it')
 })
 
 await check('/role none is never reclaimed, even while empty', async () => {
-  const { app, surface, stateFile } = await scenario({ seed: { 'session-none': null }, config: { defaultRole: ROLE_ID } })
-  await app.fire('session/created', { id: 'session-none', seq: 1 })
+  const { app, surface, stateFile, dir } = await scenario({ seed: { 'session-none': null }, config: { defaultRole: ROLE_ID } })
+  await writeSessionLog(dir, 'session-none')
+  await app.fire('session/created', { id: 'session-none', seq: CREATION_LOG.length })
   await new Promise((resolve) => setTimeout(resolve, 60))
   assert.equal((await readMemory(stateFile)).isBlank('session-none'), false, 'an opt-out is a decision, not a gap')
   assert.equal((await askSession(surface, 'session-none')).liveRoleId, null, 'so it answers none')
 })
 
 await check('an empty session that starts talking drops the marker', async () => {
-  const { app, stateFile } = await scenario({ seed: { 'session-will-talk': ROLE_ID }, config: { defaultRole: PLAIN_ID } })
-  await app.fire('session/created', { id: 'session-will-talk', seq: 1 })
+  const { app, stateFile, dir } = await scenario({ seed: { 'session-will-talk': ROLE_ID }, config: { defaultRole: PLAIN_ID } })
+  await writeSessionLog(dir, 'session-will-talk')
+  await app.fire('session/created', { id: 'session-will-talk', seq: CREATION_LOG.length })
   await settle(async () => (await readMemory(stateFile)).isBlank('session-will-talk'), 'the marker to appear')
-  const agent = fakeAgent('session-will-talk', { seq: 1 })
+  // It talks: the log grows a conversation, and the next model step must stop
+  // treating the session as empty.
+  await writeSessionLog(dir, 'session-will-talk', [...CREATION_LOG, '{"type":"user/message"}', '{"type":"assistant/message"}'])
+  const agent = fakeAgent('session-will-talk', { seq: 6 })
   await app.fire('agent/created', { agent })
   await settle(async () => (await readMemory(stateFile)).isBlank('session-will-talk') === false, 'the marker to clear')
   const memory = await readMemory(stateFile)
@@ -425,10 +483,31 @@ await check('a session with an actual conversation keeps its own role', async ()
   const { surface, dir } = await scenario({ seed: { 'session-log-used': ROLE_ID }, config: { defaultRole: PLAIN_ID } })
   const sessionDir = join(dir, 'sessions', '--D-work--', 'session-log-used')
   await mkdir(sessionDir, { recursive: true })
-  const log = ['{"type":"session"}', '{"type":"message","role":"user"}', '{"type":"message","role":"assistant"}']
+  const log = ['{"type":"session"}', '{"type":"user/message"}', '{"type":"assistant/message"}']
   await writeFile(join(sessionDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(log.join('\n') + '\n')))
   const answer = await askSession(surface, 'session-log-used')
   assert.equal(answer.liveRoleId, ROLE_ID, 'a conversation is the role it was having')
+})
+
+await check('a session that was created and never used has no conversation', async () => {
+  // Creating a session writes its header plus three config records
+  // (`permission/preset`, `sandbox/mode`, `approval/policy`), so "one record or
+  // fewer" counted every unused session as a conversation and pinned it to the
+  // role it was created under. That is the shape a workspace keeps its single
+  // unused "new chat" in.
+  const { zstdCompressSync } = await import('node:zlib')
+  const { surface, dir } = await scenario({ seed: { 'session-created-only': ROLE_ID }, config: { defaultRole: PLAIN_ID } })
+  const sessionDir = join(dir, 'sessions', '--D-work--', 'session-created-only')
+  await mkdir(sessionDir, { recursive: true })
+  const log = [
+    '{"type":"session"}',
+    '{"type":"permission/preset"}',
+    '{"type":"sandbox/mode"}',
+    '{"type":"approval/policy"}'
+  ]
+  await writeFile(join(sessionDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(log.join('\n') + '\n')))
+  const answer = await askSession(surface, 'session-created-only')
+  assert.equal(answer.liveRoleId, PLAIN_ID, 'four creation records are still not a conversation')
 })
 
 await check('an unreadable log keeps the role instead of guessing', async () => {
@@ -502,7 +581,7 @@ await check('a marker is turned into a decision once that session has spoken', a
   live = ''
   await writeFile(
     join(sessionDir, 'session.v4.jsonl.zstd'),
-    log(['{"type":"session"}', '{"type":"message"}', '{"type":"message"}'])
+    log(['{"type":"session"}', '{"type":"user/message"}', '{"type":"user/message"}'])
   )
   const agent = fakeAgent('session-spoke-none', { seq: 9 })
   await app.fire('agent/created', { agent })
@@ -516,10 +595,212 @@ await check('a marker is turned into a decision once that session has spoken', a
   assert.equal(memory.isBlank('session-spoke-none'), false, 'and the marker is gone, so no later default claims it')
 })
 
+await check('a log appended in several zstd frames is read to the last one', async () => {
+  // The store appends one frame per write, and every decoder the runtime offers
+  // stops at the end of the first frame. A conversation therefore decoded to its
+  // `session` header alone — the exact shape of an empty session — and the route
+  // answered the default role for a session that had been talking for an hour.
+  const { zstdCompressSync } = await import('node:zlib')
+  const { surface, dir } = await scenario({ seed: { 'session-log-framed': ROLE_ID }, config: { defaultRole: PLAIN_ID } })
+  const sessionDir = join(dir, 'sessions', '--D-work--', 'session-log-framed')
+  await mkdir(sessionDir, { recursive: true })
+  const frame = (line) => zstdCompressSync(Buffer.from(line + '\n'))
+  await writeFile(
+    join(sessionDir, 'session.v4.jsonl.zstd'),
+    Buffer.concat([
+      frame('{"type":"session"}'),
+      frame('{"type":"user/message"}'),
+      frame('{"type":"assistant/message"}')
+    ])
+  )
+  const answer = await askSession(surface, 'session-log-framed')
+  assert.equal(answer.liveRoleId, ROLE_ID, 'the header alone is not the whole log')
+})
+
+await check('a role picked before the first message survives it', async () => {
+  // The empty-session rule exists to undo defaults copied in by older builds, and
+  // it was applying itself to a person's own pick: `/role <id>` reached the
+  // prompt, the label kept answering the default, and the first model step
+  // replaced the pick with the default because the log was still empty.
+  const { app, surface, stateFile, dir } = await scenario({ config: { defaultRole: PLAIN_ID } })
+  const sessionId = 'session-picked-blank'
+  // The log lives in `session-<id>`; the probe strips one prefix, so the id here
+  // already carries it.
+  await writeSessionLog(dir, sessionId)
+  await app.fire('session/created', { id: sessionId, seq: CREATION_LOG.length })
+  await settle(async () => (await readMemory(stateFile)).isBlank(sessionId), 'the session to be marked empty')
+  const picker = fakeAgent(sessionId, { seq: 1 })
+  const roleCommand = app.commands.find((spec) => spec.name === 'role')
+  assert.ok(roleCommand !== undefined, 'the /role command must be registered')
+  const outcome = await roleCommand.handler({ agent: picker, rawInput: ROLE_ID })
+  assert.equal(outcome.kind, 'success', String(outcome.text))
+  assert.equal((await askSession(surface, sessionId)).liveRoleId, ROLE_ID, 'the label follows the pick at once')
+  // The first message: the harness builds a fresh agent for the same session.
+  const talking = fakeAgent(sessionId, { seq: 2 })
+  await app.fire('agent/created', { agent: talking })
+  const persona = talking.prompt.sections.get(PERSONA_SECTION) ?? ''
+  assert.ok(persona.includes(ROLE_PERSONA), `the first step speaks the picked role: ${persona}`)
+  assert.equal((await askSession(surface, sessionId)).liveRoleId, ROLE_ID, 'and the label still agrees afterwards')
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.get(sessionId), ROLE_ID, 'the pick is remembered, not overwritten by the default')
+  assert.equal(memory.isBlank(sessionId), false, 'and it is not demoted to an inheritance')
+})
+
+await check('changing the default rewrites an empty session nobody has open', async () => {
+  // A workspace reuses its single unused "new chat" instead of creating another, so
+  // the session a settings change is for usually has no agent: nothing would ever
+  // look at it again, and its memory kept the role it was created under. The record
+  // has no marker either (it predates them), so emptiness has to be proven from the
+  // log — four creation records, no conversation.
+  const { zstdCompressSync } = await import('node:zlib')
+  let live = ROLE_ID
+  const { app, stateFile, dir } = await scenario({
+    seed: {
+      'session-idle-empty': ROLE_ID,
+      'session-has-talked': ROLE_ID,
+      'session-picked': ROLE_ID,
+      'session-opted-out-empty': null
+    },
+    config: { defaultRole: { get: () => live } }
+  })
+  const writeLog = async (id, lines) => {
+    // `createBlankProbe` strips one `session-` prefix from the id, so the log lives
+    // in the directory the id already names.
+    const sessionDir = join(dir, 'sessions', '--D-work--', id)
+    await mkdir(sessionDir, { recursive: true })
+    await writeFile(join(sessionDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines.join('\n') + '\n')))
+  }
+  const createdOnly = [
+    '{"type":"session"}',
+    '{"type":"permission/preset"}',
+    '{"type":"sandbox/mode"}',
+    '{"type":"approval/policy"}'
+  ]
+  await writeLog('session-idle-empty', createdOnly)
+  await writeLog('session-has-talked', [...createdOnly, '{"type":"user/message"}', '{"type":"assistant/message"}'])
+  await writeLog('session-picked', createdOnly)
+  await writeLog('session-opted-out-empty', createdOnly)
+  const seeded = createSessionState({ file: stateFile })
+  await seeded.load()
+  await seeded.set('session-picked', ROLE_ID, { chosen: true })
+
+  live = PLAIN_ID
+  await app.fire('loader/volatile-update', [['defaultRole']])
+  await settle(async () => {
+    // The sweep writes one entry at a time, so waiting on the first one alone reads
+    // a half-finished file.
+    const memory = await readMemory(stateFile)
+    return memory.get('session-idle-empty') === PLAIN_ID && memory.get('session-picked') === PLAIN_ID
+  }, 'the empty sessions to take the new default')
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.get('session-idle-empty'), PLAIN_ID, 'an empty session with no agent still follows the default')
+  assert.equal(memory.isBlank('session-idle-empty'), true, 'and stays replaceable by the next default')
+  assert.equal(memory.get('session-has-talked'), ROLE_ID, 'a conversation keeps the role it was talking in')
+  assert.equal(
+    memory.get('session-picked'),
+    PLAIN_ID,
+    'a pick in a chat that never started follows the new default: measured on a real profile, that is why four workspaces kept the old role'
+  )
+  assert.equal(memory.isChosen('session-picked'), false, 'and the entry is an inheritance again, so the next default reaches it')
+  assert.equal(memory.get('session-opted-out-empty'), null, 'an opt-out is the one thing a default cannot answer')
+})
+
+await check('a new default reaches an idle empty session with no announcement', async () => {
+  // The loader's `volatile-update` is the documented trigger, and this row listens
+  // for it — but seven workspaces once sat on the old default while one followed,
+  // with nothing in the store showing a second pass. The route the browser polls is
+  // the witness that cannot be missed, so the sweep is driven by comparing values.
+  const { zstdCompressSync } = await import('node:zlib')
+  let live = ROLE_ID
+  const { surface, stateFile, dir } = await scenario({
+    seed: { 'session-quiet-empty': ROLE_ID },
+    config: { defaultRole: { get: () => live } }
+  })
+  const sessionDir = join(dir, 'sessions', '--D-work--', 'session-quiet-empty')
+  await mkdir(sessionDir, { recursive: true })
+  await writeFile(
+    join(sessionDir, 'session.v4.jsonl.zstd'),
+    zstdCompressSync(
+      Buffer.from(
+        ['{"type":"session"}', '{"type":"permission/preset"}', '{"type":"sandbox/mode"}', '{"type":"approval/policy"}'].join('\n') + '\n'
+      )
+    )
+  )
+  live = PLAIN_ID
+  // No `loader/volatile-update`: the browser's own poll is the only witness.
+  const answer = await askSession(surface, 'session-quiet-empty')
+  assert.equal(answer.liveRoleId, PLAIN_ID, 'the route answers the default in force')
+  // Keep asking, the way the mascot does. One read is enough in production because
+  // the poll never stops; a single shot here would race the sweep it starts.
+  await settle(async () => {
+    await askSession(surface, 'session-quiet-empty')
+    return (await readMemory(stateFile)).get('session-quiet-empty') === PLAIN_ID
+  }, 'the memory to follow without an announcement')
+})
+
+await check('a stale empty marker never rewrites a session that has spoken', async () => {
+  // The marker is cleared when a session speaks, but the plugin can be off for that
+  // moment (a hot reload, an upgrade). The log is the truth, so a marked entry whose
+  // log holds a conversation must be left exactly as it is.
+  const { zstdCompressSync } = await import('node:zlib')
+  let live = ROLE_ID
+  const { app, stateFile, dir } = await scenario({
+    seed: { 'session-stale-marker': ROLE_ID },
+    config: { defaultRole: { get: () => live } }
+  })
+  const sessionDir = join(dir, 'sessions', '--D-work--', 'session-stale-marker')
+  await mkdir(sessionDir, { recursive: true })
+  await writeFile(
+    join(sessionDir, 'session.v4.jsonl.zstd'),
+    zstdCompressSync(Buffer.from(['{"type":"session"}', '{"type":"user/message"}', '{"type":"assistant/message"}'].join('\n') + '\n'))
+  )
+  const seeded = createSessionState({ file: stateFile })
+  await seeded.load()
+  await seeded.set('session-stale-marker', ROLE_ID, { blank: true })
+
+  live = PLAIN_ID
+  await app.fire('loader/volatile-update', [['defaultRole']])
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.get('session-stale-marker'), ROLE_ID, 'a conversation is not an empty session, marker or no marker')
+})
+
+await check('a log full of commands is still an empty session', async () => {
+  // The probe used to answer "has a conversation" for any log over 64 KiB without
+  // reading it. A session nothing was said in can reach that size by running enough
+  // `/role` commands (two records each), and then the default never reached it.
+  const { zstdCompressSync } = await import('node:zlib')
+  const { randomBytes } = await import('node:crypto')
+  let live = ROLE_ID
+  const { surface, stateFile, dir } = await scenario({
+    seed: { 'session-command-happy': ROLE_ID },
+    config: { defaultRole: { get: () => live } }
+  })
+  const sessionDir = join(dir, 'sessions', '--D-work--', 'session-command-happy')
+  await mkdir(sessionDir, { recursive: true })
+  const lines = ['{"type":"session"}', '{"type":"permission/preset"}', '{"type":"sandbox/mode"}', '{"type":"approval/policy"}']
+  for (let index = 0; index < 300; index += 1) {
+    lines.push(`{"type":"command/run","seq":${index},"data":{"command":"/role whale-girl","noise":"${randomBytes(300).toString('hex')}"}}`)
+    lines.push(`{"type":"command/done","seq":${index},"data":{"ok":true}}`)
+  }
+  const text = lines.join('\n') + '\n'
+  const compressed = zstdCompressSync(Buffer.from(text))
+  assert.ok(compressed.length > 64 * 1024, `the log has to be over the old threshold (it is ${compressed.length} bytes)`)
+  await writeFile(join(sessionDir, 'session.v4.jsonl.zstd'), compressed)
+
+  live = PLAIN_ID
+  const answer = await askSession(surface, 'session-command-happy')
+  assert.equal(answer.liveRoleId, PLAIN_ID, 'a session nobody talked in answers the default however many commands were run in it')
+  await settle(async () => {
+    await askSession(surface, 'session-command-happy')
+    return (await readMemory(stateFile)).get('session-command-happy') === PLAIN_ID
+  }, 'the command-only session to take the new default')
+})
+
 if (problems.length > 0) {
   console.error(`\nverify-blank-default: ${problems.length} check(s) failed`)
   for (const problem of problems) console.error(`  - ${problem}`)
   process.exit(1)
 }
-console.log(`verify-blank-default: all 22 checks hold`)
+console.log('verify-blank-default: all 29 checks hold')
 

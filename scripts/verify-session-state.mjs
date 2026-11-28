@@ -79,6 +79,30 @@ await check('a choice is written to disk and read back by the next process', asy
   assert.equal(restarted.get('session-1'), 'whale-girl')
 })
 
+await check('an explicit pick is stored as a choice, not as an inheritance', async () => {
+  // A pick made in a conversation that has not started yet is indistinguishable on
+  // disk from a default copied in by an older build — unless the entry says which
+  // one it is. Without that, the empty-session pass took the pick back.
+  assert.equal(await state.set('session-chosen', 'whale-girl', { chosen: true }), true)
+  const raw = await read()
+  assert.equal(raw.sessions['session-chosen'].chosen, true, 'the marker must reach the file')
+  assert.equal(raw.sessions['session-chosen'].blank, undefined, 'the two markers are exclusive')
+
+  const restarted = createSessionState({ file })
+  await restarted.load()
+  assert.equal(restarted.isChosen('session-chosen'), true, 'a restart must still know it was a choice')
+  assert.equal(restarted.isBlank('session-chosen'), false)
+
+  // Inherited first, then picked: the pick must win and clear the marker.
+  assert.equal(await state.set('session-chosen', 'whale-girl', { blank: true }), true)
+  assert.equal(state.isBlank('session-chosen'), true, 'a plain re-mark demotes it, on purpose')
+  assert.equal(await state.set('session-chosen', 'whale-girl', { chosen: true }), true)
+  assert.equal(state.isChosen('session-chosen'), true)
+  assert.equal(state.isBlank('session-chosen'), false, 'choosing clears the inherited marker')
+  assert.equal(await state.set('session-chosen', 'whale-girl', { chosen: true }), false, 'and re-picking writes nothing')
+  await state.remove('session-chosen')
+})
+
 await check('re-remembering the same role does not rewrite the file', async () => {
   const before = await readFile(file, 'utf8')
   assert.equal(await state.set('session-1', 'whale-girl'), false)
