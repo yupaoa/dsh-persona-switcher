@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Changed
+
+- **`role_probe` 的「registered commands」改读公开发现接口，不再碰私有成员。** 该行原来用
+  `ctx.commands.view(agent).keys()`；`view()` 在 0.3.x 是 TS `private`
+  （`interaction/commands/src/index.ts:470`），`list()` 才是带 `@Remote` 的公开面。两者在 0.3.0-rc.1 里同源
+  ——`list()` 本身就是 `view()` 的 descriptor 投影（同文件 `:315-319`），而注册时 Map 的键与 descriptor 的
+  `name` 同源（`:212`、`:289`），所以输出集合恒等，只换了取值方式。这一处是 `role_probe` 唯一的私有依赖，
+  而该行不在 `try/catch` 内：私有面若被删，挂掉的是整个诊断工具。保留 `.sort()` 是防御性的——`list()` 的
+  排序口径若变，输出也不漂。
+
+### Compatibility
+
+- **`engines.dsh` 补上 0.4 上限。** 原声明 `>=0.2.0-rc.1 || >=0.2.1-rc.1 || >=0.2.2-rc.1` 是三个互相包含的
+  从句，并集等于最松的那一条，即实际无上限、且声称支持 0.2.0 那一代。改为 `>=0.2.0-rc.1 <0.4.0-0`：0.4.0
+  及其预发布会被拒载（安装与激活都校验 `engines.dsh`），避免未经评估的新版本静默加载；0.3.x 全系列照常
+  通过。已在 DSH 0.3.0-rc.1 上验证：`role_probe` 正常输出命令名数组
+  （`["compact","export","feedback","find-plugin","goal","permission","plan","role"]`）。
+- **`engines.node` 对齐 DSH 0.3.0-rc.1 的运行时要求**：`^22.19.0 || >=24.0.0` → `^24.22.3 || >=26.13.1`
+  （内置 undici 含 2026-11 安全修复）。原范围比宿主宽松，永远拦不住，但宣称支持 Node 22 并不成立。
+
+### Build
+
+- 重建 `lib/client.js`：设置页显示的版本号由构建期 `__PS_VERSION__` 注入
+  （`scripts/build-client.mjs:67`），随 `package.json` 升到 0.5.0，界面上的 `v0.4.9` 因此同步。
+
 ## [0.4.9] - 2026-11-28
 
 ### Fixed
