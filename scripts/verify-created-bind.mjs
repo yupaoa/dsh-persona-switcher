@@ -105,12 +105,16 @@ const scopedPrompt = () => {
   }
 }
 
-/** A stand-in for one agent. */
-const fakeAgent = (sessionId, { depth = 0 } = {}) => {
+/**
+ * A stand-in for one agent.
+ *
+ * DSH 0.4 carries delegation in `session.header.delegationDepth` and/or
+ * `options.subagentDepth`.
+ */
+const fakeAgent = (sessionId, { header = { delegationDepth: 0 }, options } = {}) => {
   const prompt = scopedPrompt()
-  return {
-    session: { id: sessionId },
-    depth,
+  const agent = {
+    session: { id: sessionId, header },
     prompt,
     ctx: {
       get(name) {
@@ -121,6 +125,8 @@ const fakeAgent = (sessionId, { depth = 0 } = {}) => {
       }
     }
   }
+  if (options !== undefined) agent.options = options
+  return agent
 }
 
 /** A stand-in for the plugin host surface `apply()` drives. */
@@ -134,6 +140,7 @@ const fakeHost = (liveAgents = []) => {
     commands: [],
     tools: [],
     toolWithdrawals: 0,
+    effectCleanups: [],
     liveAgents,
     ctx: {
       logger: {
@@ -158,9 +165,14 @@ const fakeHost = (liveAgents = []) => {
         // The row withdraws a registration by calling what `effect` returned, so
         // this cannot be a no-op: a stub that swallows it would make every
         // "the tool is gone" assertion pass while nothing was withdrawn.
-        return () => {
+        let disposed = false
+        const dispose = () => {
+          if (disposed) return
+          disposed = true
           if (typeof value === 'function') value()
         }
+        if (typeof value === 'function') app.effectCleanups.push(dispose)
+        return dispose
       },
       inject(names, run) {
         if (names.includes('agents')) run({ agents: { list: () => liveAgents } })
@@ -195,6 +207,9 @@ const fakeHost = (liveAgents = []) => {
     let result
     for (const handler of list) result = await handler(...args)
     return result
+  }
+  app.unload = () => {
+    for (const dispose of app.effectCleanups.splice(0).reverse()) dispose()
   }
   return app
 }
@@ -290,11 +305,49 @@ await check('the creation bind is idempotent and the pre-step reconcile leaves i
   )
 })
 
-await check("a delegated child keeps its parent's persona", async () => {
-  const { app } = await scenario({ seed: { 'session-child': ROLE_ID }, config: { defaultRole: ROLE_ID } })
-  const child = fakeAgent('session-child', { depth: 1 })
+await check('a root with persisted depth zero still gets the default', async () => {
+  const { app } = await scenario({ config: { defaultRole: PLAIN_ID } })
+  const root = fakeAgent('session-rc1-root')
+  await app.fire('agent/created', { agent: root, source: 'user' })
+  assert.equal(root.prompt.sections.get(PERSONA_SECTION), PLAIN_PERSONA)
+})
+
+await check('a child with only persisted header depth keeps its parent persona', async () => {
+  const { app, stateFile } = await scenario({ config: { defaultRole: ROLE_ID } })
+  const child = fakeAgent('session-rc1-header-child', {
+    header: { delegationDepth: 1, parentSession: 'session-parent', origin: 'subagent' }
+  })
   await app.fire('agent/created', { agent: child, source: 'subagent' })
   assert.equal(child.prompt.sections.size, 0, 'a child must get no scoped persona of its own')
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.get('session-rc1-header-child'), undefined, 'the child must not enter the plugin state')
+})
+
+await check('a child with only runtime subagentDepth keeps its parent persona', async () => {
+  const { app } = await scenario({ config: { defaultRole: ROLE_ID } })
+  const child = fakeAgent('session-rc1-option-child', {
+    options: { subagentDepth: 1 }
+  })
+  await app.fire('agent/created', { agent: child, source: 'subagent' })
+  assert.equal(child.prompt.sections.size, 0, 'runtime depth alone must identify a delegated child')
+})
+
+await check('a child stays untouched on agent/pre-step too', async () => {
+  const { app, stateFile } = await scenario({ config: { defaultRole: ROLE_ID } })
+  const child = fakeAgent('session-rc1-step-child', {
+    header: { delegationDepth: 1, parentSession: 'session-parent', origin: 'subagent' },
+    options: { subagentDepth: 1 }
+  })
+  const decision = { kind: 'continue', messages: [] }
+  const returned = await app.fire(
+    'agent/pre-step',
+    { agent: child, messages: [], step: 1, signal: undefined },
+    async () => decision
+  )
+  assert.equal(returned, decision, 'a child must pass through the step untouched')
+  assert.equal(child.prompt.sections.size, 0, 'the pre-step seam must not bind a child either')
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.get('session-rc1-step-child'), undefined, 'the pre-step seam must not write child state')
 })
 
 await check('a session that chose the deployment persona is never reclaimed by the default', async () => {
@@ -341,11 +394,10 @@ await check('the creation listener never rejects, so it cannot roll a session cr
   const { app } = await scenario({ seed: { 'session-poisoned': ROLE_ID } })
   await app.fire('agent/created', {})
   await app.fire('agent/created', { agent: undefined })
-  await app.fire('agent/created', { agent: { depth: 0 } })
+  await app.fire('agent/created', { agent: { session: { header: { delegationDepth: 0 } } } })
   await app.fire('agent/created', {
     agent: {
-      session: { id: 'session-poisoned' },
-      depth: 0,
+      session: { id: 'session-poisoned', header: { delegationDepth: 0 } },
       ctx: {
         get() {
           throw new Error('a prompt registry that cannot be reached')
@@ -365,6 +417,15 @@ await check('an agent that was already live when the row loaded is bound too', a
   await settle(() => live.prompt.sections.has(PERSONA_SECTION), 'the boot sweep to bind a live agent')
   assert.equal(live.prompt.sections.get(PERSONA_SECTION), ROLE_PERSONA)
   assert.ok(app.systemSections.length >= 1, 'the row still publishes its own prompt section')
+})
+
+await check('unloading the plugin withdraws the persona sections it installed', async () => {
+  const { app } = await scenario({ seed: { 'session-unload': ROLE_ID } })
+  const agent = fakeAgent('session-unload')
+  await app.fire('agent/created', { agent })
+  assert.equal(agent.prompt.sections.get(PERSONA_SECTION), ROLE_PERSONA)
+  app.unload()
+  assert.equal(agent.prompt.sections.has(PERSONA_SECTION), false, 'plugin unload must withdraw the persona section')
 })
 
 await check('the diagnostic tool follows the volatile switch without a restart', async () => {
@@ -411,4 +472,4 @@ if (problems.length > 0) {
   for (const problem of problems) console.error(`  - ${problem}`)
   process.exit(1)
 }
-console.log('verify-created-bind: all 10 checks hold')
+console.log('verify-created-bind: all 14 checks hold')

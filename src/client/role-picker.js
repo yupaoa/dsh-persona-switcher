@@ -40,8 +40,8 @@ const describeRole = (role, current, t) => {
  * The binding is a live value, not the session's memory: a session that
  * inherited the configured default carries a role its memory never recorded, and
  * the tick has to follow the role in force. The read is cosmetic, so a Host that
- * cannot answer (an older build, a route that is not mounted) leaves the list
- * usable and simply ticks nothing.
+ * cannot answer (a transient failure, a route that is not mounted) leaves the
+ * list usable and simply ticks nothing.
  *
  * @param sessionId - the browser session's id.
  * @param api - the role-library API caller.
@@ -51,7 +51,7 @@ const loadLiveRole = async (sessionId, api, strict = false) => {
   if (typeof sessionId !== 'string' || sessionId === '') return null
   try {
     const payload = await api('GET', `/session?session=${encodeURIComponent(sessionId)}`)
-    const live = payload && Object.hasOwn(payload, 'liveRoleId') ? payload.liveRoleId : payload?.roleId
+    const live = payload?.liveRoleId
     return typeof live === 'string' && live !== '' ? live : null
   } catch (error) {
     if (strict) throw error

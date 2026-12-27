@@ -20,15 +20,13 @@
  *     `localStorage` namespace, `z-index: 995` under their rope's 996, and no
  *     CSS `filter` (their header comment records the white-flash failure).
  *
- * The components are driven by the small hook host below rather than by
- * `react-dom`'s concurrent renderer. That is a deliberate choice: `createRoot` +
- * `act` in a stubbed DOM fights React 18's scheduler ("Should not already be
- * working", plus updates leaking between roots), and the interesting logic here
- * is effects and event handlers, not the commit phase. The hook host implements
- * the same rules React does — state keyed by call order, dependency-array
- * comparison, cleanups before re-runs and on unmount — and `installMascot` is
- * still exercised against the real `createRoot`, so the wiring claim ("nothing
- * happens without a real host") is checked rather than assumed.
+ * The components are driven by the small hook host below rather than by a live
+ * React root. The interesting logic here is effects and event handlers, not the
+ * commit phase. The hook host implements the same rules React does — state
+ * keyed by call order, dependency-array comparison, cleanups before re-runs and
+ * on unmount — while `installMascot` is exercised against a slot-registration
+ * double, checking that it contributes to `shell.overlay` and appends no DOM
+ * of its own.
  *
  * Exits non-zero when any check fails.
  */
@@ -68,7 +66,6 @@ registerHooks({
 })
 
 const require = createRequire(import.meta.url)
-const ReactDOM = require('react-dom/client')
 const reactExportsPath = require.resolve('react')
 const reactExportsUrl = pathToFileURL(reactExportsPath).href
 const realReact = require('react')
@@ -82,9 +79,8 @@ const realReact = require('react')
  * resolved to this generated module, which re-exports the real React for
  * everything else and forwards the three hooks the host drives.
  *
- * `react-dom/client` is untouched and needs no patching: only the client module
- * imports `react` directly, and the shim's own re-export uses the absolute URL
- * so node_modules resolution cannot send it anywhere else.
+ * Only the client module imports `react` directly, and the shim's own re-export
+ * uses the absolute URL so node_modules resolution cannot send it elsewhere.
  */
 const shimUrl = 'dsh-react-hook-shim:react'
 const shimSource = `export * from ${JSON.stringify(reactExportsUrl)}
@@ -359,24 +355,10 @@ for (const name of ['HTMLIFrameElement', 'HTMLElement', 'Element', 'Node', 'Docu
 globalThis.document = documentStub
 globalThis.window = windowStub
 globalThis.localStorage = localStorageStub
-// Tells React it is running under a test harness, so `createRoot` commits its
-// work synchronously instead of parking it with the scheduler for a later task.
-// Without it the first commit lands after this harness has moved on (and takes
-// a path that probes `window.HTMLIFrameElement`, which a stub DOM has no reason
-// to define). The mascot's content is exercised by the hook host below; this is
-// only here so the mount wiring checks are deterministic.
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
 /**
- * Drop React's "update not wrapped in act" notices for the REAL root that §2
- * mounts.
- *
- * That root is driven by the same live handshake as the app (seat snapshot,
- * `/session`, `/roles`), so its updates arrive on the fetch's schedule and
- * cannot be wrapped — and §3 onward already proves what it would render, through
- * the hook host, where every update is observed. Wrapping that root in `act`
- * instead is what produced React 18's "Should not already be working" in this
- * harness. Every other warning still reaches the console: silencing these
- * notices must not hide a genuine render error.
+ * Drop React's "update not wrapped in act" notices emitted by the hook host.
+ * Every other warning still reaches the console: silencing these notices must
+ * not hide a genuine render error.
  */
 const reactError = console.error
 console.error = (...args) => {
@@ -597,16 +579,13 @@ const realPoll = async (label, predicate, timeoutMs = 3000) => {
 /* ── Fetch stub: records every request, serves canned host responses ─── */
 class FakeAbortError extends Error {}
 const requests = []
-let sessionAnswer = { ok: true, roleId: null }
+let sessionAnswer = { ok: true, roleId: null, liveRoleId: null }
 /** Artificial latency for `/session`, so a test can pin down a restart race. */
 let sessionDelayMs = 0
 let rolesAnswer = { ok: true, roles: [] }
 /**
- * The revision counter's answer, or `null` for "this host predates the
- * endpoint" — the two cases the mascot has to tell apart.
- *
- * It is a getter so a test can bump it with `bumpRevision()` and have every
- * later poll see the new value, exactly as the host does.
+ * The revision counter's answer. Bumped with `bumpRevision()` so every later
+ * poll sees the new value, exactly as the host does.
  */
 let revisionAnswer = null
 /** When true, the `/roles` read answers 500 — a transient host failure. */
@@ -617,11 +596,6 @@ const revisionReads = { count: 0 }
 const bumpRevision = () => {
   revisionAnswer = { ok: true, revision: (revisionAnswer?.revision ?? 0) + 1 }
 }
-/** Treat the host as one without a counter endpoint (a 404). */
-const noRevisionEndpoint = () => {
-  revisionAnswer = null
-}
-
 globalThis.fetch = async (url, options = {}) => {
   const target = String(url)
   requests.push(target)
@@ -787,6 +761,46 @@ const mkSeat = (initial) => {
 }
 const mkCtx = (seatService) => ({ get: (name) => (name === 'sidebarRight' ? seatService : undefined), effect: () => () => {} })
 
+/** A slots double: inject runs its registration factory and both disposers are live. */
+const mkSlots = () => {
+  const registrations = []
+  const injections = []
+  let disposed = 0
+  const slots = {
+    inject(slotName, registerFn) {
+      injections.push(slotName)
+      const registration = registerFn()
+      const disposeRegistration = typeof registration === 'function' ? registration : () => {}
+      let live = true
+      return () => {
+        if (!live) return
+        live = false
+        disposed += 1
+        disposeRegistration()
+      }
+    },
+    register(options, component) {
+      const entry = { ...options, component }
+      registrations.push(entry)
+      let live = true
+      return () => {
+        if (!live) return
+        live = false
+        const at = registrations.indexOf(entry)
+        if (at >= 0) registrations.splice(at, 1)
+      }
+    }
+  }
+  return {
+    slots,
+    registrations,
+    injections,
+    get disposed() {
+      return disposed
+    }
+  }
+}
+
 /** The seat the visible-state block drives; one identity for its whole life. */
 const visibleSeat = mkSeat('session-a')
 const visibleCtx = mkCtx(visibleSeat.service)
@@ -852,20 +866,44 @@ check(
   check('and that prefix is the host schema default', hostDefault === declared, `${hostDefault} vs ${declared}`)
 }
 
-/* ── 2. Mount wiring (the real createRoot path) ───────────────────────── */
+/* ── 2. Mount wiring (the shell.overlay slot path) ────────────────────── */
 {
   resetRequests()
-  const dispose = installMascot(mkCtx(mkSeat('session-a').service), IDENTITY)
+  const slotDouble = mkSlots()
+  const slotsCtx = { ...mkCtx(mkSeat('session-a').service), slots: slotDouble.slots }
+  const dispose = installMascot(slotsCtx, IDENTITY)
   if (typeof dispose !== 'function') {
     console.error('installMascot refused to mount; the remaining checks need it')
     process.exit(1)
   }
-  const dock = documentStub.getElementById('dsh-persona-switcher-mascot-dock')
-  check('installMascot creates its own dock on <body>', dock !== null && dock.parentNode === documentStub.body)
-  check('dock id is distinct from the rope dock', dock !== null && dock.id !== 'dsh-wallpaper-engine-rope-dock')
-  const styleNode = documentStub.getElementById('persona-switcher-mascot-style')
-  const styleText = styleNode === null ? '' : styleNode.textContent
-  check('stylesheet installed under its own id', styleNode !== null)
+  check('installMascot injects into the frame overlay slot', slotDouble.injections.includes('shell.overlay'), slotDouble.injections.join(','))
+  check('it registers exactly one mascot entry', slotDouble.registrations.length === 1, `${slotDouble.registrations.length} entries`)
+  const entry = slotDouble.registrations[0]
+  check('the mascot entry carries its own id', entry?.id === 'persona-switcher-mascot', String(entry?.id))
+  check('dock id is distinct from the rope dock', entry?.id !== 'dsh-wallpaper-engine-rope-dock')
+  check(
+    'installing writes no DOM outside the slot component',
+    documentStub.getElementById('dsh-persona-switcher-mascot-dock') === null &&
+      documentStub.getElementById('persona-switcher-mascot-style') === null
+  )
+  const slotView = renderComponent(entry.component, {})
+  const slotChildren = Array.isArray(slotView.element?.props?.children)
+    ? slotView.element.props.children
+    : [slotView.element?.props?.children]
+  const styleElement = slotChildren.find((item) => item?.type === 'style')
+  const dockElement = slotChildren.find(
+    (item) => item?.type === 'div' && item.props?.id === 'dsh-persona-switcher-mascot-dock'
+  )
+  const styleText = String(styleElement?.props?.children ?? '')
+  check('stylesheet is rendered by the slot component under its own id', styleElement?.props?.id === 'persona-switcher-mascot-style')
+  check('the slot component renders the mascot dock', dockElement !== undefined)
+  check(
+    'the dock wraps the mascot gate with the plugin context and translator',
+    dockElement?.props?.children?.type === MascotGate &&
+      dockElement?.props?.children?.props?.ctx === slotsCtx &&
+      dockElement?.props?.children?.props?.t === IDENTITY,
+    String(dockElement?.props?.children?.type)
+  )
   check('mascot paints at z-index 995 (below the rope 996)', /z-index:\s*995/.test(styleText))
   check('no CSS filter anywhere in the mascot stylesheet', !/filter\s*:/.test(styleText))
   // The flip: the turn is a keyframe on the card and faces hide their back side.
@@ -908,32 +946,21 @@ check(
     check('reduced motion does not cancel the hover growth', !/transform:\s*none/.test(body), body.trim())
     check('reduced motion does drop the easing', /transition:\s*none/.test(body))
   }
-  // The real renderer (not the hook host) has to paint something into the dock,
-  // or "installMascot creates a dock" would be true of an empty div.
-  await poll('the real React root paints into the dock', () => dock.childNodes.length > 0, 3000)
   dispose()
-  // The teardown is deferred on purpose — React refuses a synchronous unmount
-  // while it is rendering, so the plugin's disposal cannot unmount inline.
-  await settle(20)
-  // The dock NODE deliberately stays: the module keeps it (and its root), and the
-  // next install re-renders into it. Deleting it here is what made a re-applied
-  // effect mount a second root onto a node a stale unmount was about to remove —
-  // the mascot then vanished with no error anywhere. Its CONTENT must be gone.
-  check('disposer empties the dock', dock.childNodes.length === 0, `${dock.childNodes.length} child node(s) left`)
-  check('disposer keeps the dock node for reuse', documentStub.getElementById('dsh-persona-switcher-mascot-dock') === dock)
+  check('disposer unregisters the overlay entry', slotDouble.registrations.length === 0, `${slotDouble.registrations.length} entries left`)
+  check('disposer leaves no dock node behind', documentStub.getElementById('dsh-persona-switcher-mascot-dock') === null)
   check('disposer leaves the settings stylesheet alone', documentStub.getElementById('persona-switcher-settings-style') === null)
+  slotView.unmount()
 }
 
-/* ── 2b. The mount is skippable (a host without a DOM or without a context) ── */
+/* ── 2b. The mount is skippable (a host without slots or without a context) ── */
 {
-  const before = documentStub.getElementById('dsh-persona-switcher-mascot-dock')
-  check('the dock from the previous install is the one still on the page', before !== null)
-  check('installMascot needs a ctx.effect', installMascot({}, IDENTITY) === undefined)
-  const bare = installMascot({ effect: () => () => {} }, IDENTITY)
-  check('a ctx without get() still mounts (sidebarRight is optional)', typeof bare === 'function')
+  check('installMascot needs a ctx with slots', installMascot({}, IDENTITY) === undefined)
+  const slotDouble = mkSlots()
+  const bare = installMascot({ slots: slotDouble.slots }, IDENTITY)
+  check('a ctx without get() still registers (sidebarRight is optional)', typeof bare === 'function' && slotDouble.registrations.length === 1)
   bare()
-  await settle(20)
-  check('that install reused the same dock node', documentStub.getElementById('dsh-persona-switcher-mascot-dock') === before)
+  check('that install is removed by its disposer', slotDouble.registrations.length === 0)
 }
 
 /* ── 3. Silent states: switch off, no role, no artwork, no seat ───────── */
@@ -952,7 +979,7 @@ check(
 
 {
   resetRequests()
-  sessionAnswer = { ok: true, roleId: null }
+  sessionAnswer = { ok: true, roleId: null, liveRoleId: null }
   rolesAnswer = { ok: true, roles: [{ id: 'session-a', name: 'A', mascot: null }] }
   const view = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-a').service), t: IDENTITY, onShown: () => {} })
   await poll('a seat on screen ⇒ /session is asked', () => countOf('/session') > 0)
@@ -968,7 +995,7 @@ check(
 
 {
   resetRequests()
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = { ok: true, roles: [{ id: 'amiya', name: '阿米娅', mascot: null }] }
   const view = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-a').service), t: IDENTITY, onShown: () => {} })
   await poll('a role is asked about its artwork through /roles', () => {
@@ -1020,7 +1047,8 @@ check(
 }
 
 {
-  const returned = installMascot({ effect: () => () => {}, logger: { warn: (...args) => console.error('[mount-warn]', ...args) } }, IDENTITY)
+  const slotDouble = mkSlots()
+  const returned = installMascot({ slots: slotDouble.slots, logger: { warn: (...args) => console.error('[mount-warn]', ...args) } }, IDENTITY)
   check('a ctx without get() still mounts (sidebarRight is optional)', typeof returned === 'function')
   returned()
   await settle(20)
@@ -1033,7 +1061,7 @@ check(
   // depends on the context identity, so a fresh object per render would re-arm
   // the subscription every time and keep clearing the session (which is correct
   // for a replaced service, and fatal for a test that fabricates one per call).
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = {
     ok: true,
     roles: [
@@ -1063,7 +1091,7 @@ check(
 
   /* 4a. Hysteresis — a seat change drops the old role before the new one is known. */
   resetRequests()
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   visibleSeat.set('session-b')
   view.render()
   check('seat change stops showing the previous artwork immediately', imageOf(view.element) === undefined, layerOf(view.element)?.className)
@@ -1071,7 +1099,7 @@ check(
   check('the previous session role is never reused for the new seat', !requests.some((url) => url.includes('session-a')))
 
   /* 4b. Back to a role with artwork, then drag it. */
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   visibleSeat.set('session-a')
   view.render()
   await poll('artwork returns for the restored seat', () => {
@@ -1329,7 +1357,7 @@ check(
   // the artwork keeps its own aspect ratio.
   storage.set(SIZE_KEY, '2')
   storage.set(SHOWN_KEY, '1')
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = {
     ok: true,
     roles: [{ id: 'amiya', name: '阿米娅', mascot: { image: '/persona-switcher/mascot-file/amiya-abc.png', box: '512x768' } }]
@@ -1406,9 +1434,9 @@ const realSleep = sleep
   // the role was only read when the SEAT changed. A seat does not change when a
   // session is rebound, so the role has to be re-read on its own cycle.
   storage.delete(SHOWN_KEY)
-  noRevisionEndpoint()
+  bumpRevision()
   resetRequests()
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = {
     ok: true,
     roles: [
@@ -1429,7 +1457,7 @@ const realSleep = sleep
   // exactly as the host does it (the seat never moves). The replacement is shown
   // by turning a card, so the new art is on screen (as the back face) before the
   // turn commits to it — `paintsSrc` asks the honest question.
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   await realPoll('a switch is picked up without re-entering the session', () => {
     view.render()
     return paintsSrc(view.element, 'whale-def')
@@ -1439,7 +1467,7 @@ const realSleep = sleep
   check('picking it up meant asking the host again', countOf('/session') > before, `${before} -> ${countOf('/session')}`)
 
   // And the other direction: /role none must take it away just as promptly.
-  sessionAnswer = { ok: true, roleId: null }
+  sessionAnswer = { ok: true, roleId: null, liveRoleId: null }
   await realPoll('clearing the role takes the mascot away', () => {
     view.render()
     return hiddenMascot(view.element)
@@ -1452,14 +1480,14 @@ const realSleep = sleep
 {
   const fastRole = (id, src) => ({ id, name: id, mascot: { image: src, box: '512x768' } })
   storage.delete(SHOWN_KEY)
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = {
     ok: true,
     roles: [fastRole('amiya', '/persona-switcher/mascot-file/a.png'), fastRole('whale-girl', '/persona-switcher/mascot-file/w.png')]
   }
 
   // (a) A host WITH the counter: a live switch must be picked up within a poll
-  // cycle, i.e. almost immediately — NOT after the 1.5s role cycle.
+  // cycle, i.e. almost immediately.
   revisionReads.count = 0
   bumpRevision()
   resetRequests()
@@ -1472,7 +1500,7 @@ const realSleep = sleep
   await realPoll('the revision counter is being polled', () => revisionReads.count > 0, 4000)
   const beforeCount = countOf('/session')
   const startedAt = Date.now()
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   bumpRevision()
   await realPoll('one counter cycle is enough to follow a switch', () => {
     view.render()
@@ -1551,41 +1579,14 @@ const realSleep = sleep
   check('a stale roleId cannot keep artwork after the live role is gone', imageOf(noneView.element) === undefined)
   noneView.unmount()
 
-  // (b) A host WITHOUT the counter (a 404): the mascot must keep working, just
-  // on the slow cycle. This is the supported older-host path.
-  // The session starts on the amiya role again: part (a) left the shared
-  // answer on whale-girl, and this check waits for a.png, so it has to be
-  // looking at a session bound to amiya or it waits forever.
-  sessionAnswer = { ok: true, roleId: 'amiya' }
-  resetRequests()
-  const slow = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-slow').service), t: IDENTITY, onShown: () => {} })
-  await realPoll('the slow mascot mounts on a host without the counter', () => {
-    slow.render()
-    return imageOf(slow.element)?.props?.src?.includes('/a.png') === true
-  }, 8000)
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
-  await realPoll('a switch still arrives without the counter', () => {
-    slow.render()
-    return paintsSrc(slow.element, '/w.png')
-  }, 9000)
-  check('the fallback path follows the switch too', paintsSrc(slow.element, '/w.png'))
-  slow.unmount()
 }
 
 /* ── 12. A host that is not answering must not be hammered ─────────────── */
-// The role read used to swallow every failure into `null`, so its backoff branch
-// was unreachable: a host that started failing while the fast cadence was live
-// was asked for the session four times a second, indefinitely — and because the
-// cadence came from a captured `fast`, the slow fallback could not engage either.
-//
-// The read has to be driven by the counter to land on the fast cycle at all: with
-// a 404 on /revision this mascot is on the 1500ms fallback, and "it asked twice
-// in two seconds" would be true either way. So the counter is published here and
-// bumped, exactly as a live host does, and the assertion only counts once the
-// fast cycle has actually been observed.
+// The role read runs every 250ms while the seat is visible. Once a request
+// fails it must back off to SESSION_RETRY_MS instead of spinning.
 {
   bumpRevision()
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = { ok: true, roles: [{ id: 'amiya', name: 'amiya', mascot: { image: '/persona-switcher/mascot-file/a.png', box: '512x768' } }] }
   resetRequests()
   const view = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-down').service), t: IDENTITY, onShown: () => {} })
@@ -1594,14 +1595,13 @@ const realSleep = sleep
     return imageOf(view.element)?.props?.src?.includes('/a.png') === true
   }, 8000)
 
-  // Drive the counter once, exactly as a `/role` switch does: the role effect
-  // re-runs with the fast cadence and keeps asking on its own from there.
+  // A live switch drives the counter and exercises the steady-state loop.
   resetRequests()
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   bumpRevision()
   await realPoll('the counter puts the role read on the fast cycle', () => countOf('/session') >= 3, 6000)
-  const fastObserved = countOf('/session') >= 3
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  const steadyObserved = countOf('/session') >= 3
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
 
   hostDown = true
   // "It only asked once" is also what a torn-down loop looks like, so first prove
@@ -1619,13 +1619,13 @@ const realSleep = sleep
   hostDown = false
   check(
     'a dead host is backed off, not hammered',
-    fastObserved && stillAlive && attemptsDuring === 0,
-    `fast=${fastObserved}, alive=${stillAlive}, ${attemptsDuring} retr(ies) in the 2500ms after the first failure`
+    steadyObserved && stillAlive && attemptsDuring === 0,
+    `steady=${steadyObserved}, alive=${stillAlive}, ${attemptsDuring} retr(ies) in the 2500ms after the first failure`
   )
 
   // And it must recover on its own, without a seat change. The failed read left
   // the loop on the 8s retry cycle, which is inside this timeout.
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   rolesAnswer = { ok: true, roles: [{ id: 'whale-girl', name: 'whale-girl', mascot: { image: '/persona-switcher/mascot-file/w.png', box: '512x768' } }] }
   await realPoll('the mascot resumes once the host answers again', () => {
     view.render()
@@ -1642,8 +1642,8 @@ const realSleep = sleep
 // in-window switch was ignored until the page was reloaded.
 {
   storage.delete(SHOWN_KEY)
-  noRevisionEndpoint()
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  bumpRevision()
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = { ok: true, roles: [{ id: 'amiya', name: 'amiya', mascot: { image: '/persona-switcher/mascot-file/a.png', box: '512x768' } }] }
   resetRequests()
   const view = renderComponent(MascotGate, { ctx: mkCtx(mkSeat('session-switch').service), t: IDENTITY, onShown: () => {} })
@@ -1724,8 +1724,8 @@ const realSleep = sleep
   // the replacement directly (a safe degrade, but not the path under test here).
   storage.delete(SHOWN_KEY)
   reducedMotion.matches = false
-  noRevisionEndpoint()
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  bumpRevision()
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = flipRoles()
   resetRequests()
   const first = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-flip').service), t: IDENTITY, onShown: () => {} })
@@ -1739,7 +1739,7 @@ const realSleep = sleep
   check('and the box is not marked flipping', !String(layerOf(first.element).props.className).includes('is-flipping'))
 
   /* 14c. A replacement turns: two faces, old front, new back, box sized to new. */
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   await realPoll('the replacement starts a turn', () => {
     first.render()
     return divWithClass(first.element, 'ps-mascot__card') !== undefined
@@ -1765,7 +1765,7 @@ const realSleep = sleep
 
   /* 14e. A turn that loses its animationend still commits (fallback timer). */
   rolesAnswer = flipRoles()
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   await realPoll('the reverse turn starts', () => {
     first.render()
     return divWithClass(first.element, 'ps-mascot__card') !== undefined
@@ -1780,14 +1780,14 @@ const realSleep = sleep
 
   /* 14f. Reduced motion: the same replacement swaps in place, no card. */
   reducedMotion.matches = true
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = flipRoles()
   const reduce = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-reduce').service), t: IDENTITY, onShown: () => {} })
   await realPoll('the reduce-mode mascot shows the first art', () => {
     reduce.render()
     return paintsSrc(reduce.element, '/a.png')
   }, 8000)
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   await realPoll('a replacement under reduce swaps in place', () => {
     reduce.render()
     return paintsSrc(reduce.element, '/w.png')
@@ -1806,14 +1806,14 @@ const realSleep = sleep
   // 'never' — the swap must be in place.
   storage.set(MOTION_KEY, 'always')
   reducedMotion.matches = true
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   rolesAnswer = flipRoles()
   const forced = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-forced').service), t: IDENTITY, onShown: () => {} })
   await realPoll("'always' mounts the first art under system reduce", () => {
     forced.render()
     return paintsSrc(forced.element, '/a.png')
   }, 8000)
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   await realPoll("'always' turns even though the system reports reduce", () => {
     forced.render()
     return divWithClass(forced.element, 'ps-mascot__card') !== undefined
@@ -1824,13 +1824,13 @@ const realSleep = sleep
 
   storage.set(MOTION_KEY, 'never')
   reducedMotion.matches = false
-  sessionAnswer = { ok: true, roleId: 'amiya' }
+  sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: 'amiya' }
   const silenced = renderComponent(PersonaMascot, { ctx: mkCtx(mkSeat('session-silenced').service), t: IDENTITY, onShown: () => {} })
   await realPoll("'never' mounts the first art with the system allowing animation", () => {
     silenced.render()
     return paintsSrc(silenced.element, '/a.png')
   }, 8000)
-  sessionAnswer = { ok: true, roleId: 'whale-girl' }
+  sessionAnswer = { ok: true, roleId: 'whale-girl', liveRoleId: 'whale-girl' }
   await realPoll("'never' swaps in place even though the system allows animation", () => {
     silenced.render()
     return paintsSrc(silenced.element, '/w.png')

@@ -183,8 +183,7 @@ const scopedPrompt = () => {
 const fakeAgent = (sessionId, { seq } = {}) => {
   const prompt = scopedPrompt()
   return {
-    session: { id: sessionId, seq },
-    depth: 0,
+    session: { id: sessionId, seq, header: { delegationDepth: 0 } },
     prompt,
     ctx: { get: (name) => (name === 'systemPrompt' ? prompt : undefined) }
   }
@@ -418,7 +417,7 @@ await check('opening an empty session marks its role as inherited, not chosen', 
   // A session that was just created holds four records, not one: the marker has to be
   // decided by those records and not by the announcement's sequence number.
   await writeSessionLog(dir, 'session-inherited')
-  await app.fire('session/created', { id: 'session-inherited', seq: CREATION_LOG.length })
+  await app.fire('session/created', { id: 'session-inherited', header: { delegationDepth: 0 }, seq: CREATION_LOG.length })
   await settle(async () => (await readMemory(stateFile)).isBlank('session-inherited'), 'the empty-session marker')
   const answer = await askSession(surface, 'session-inherited')
   assert.equal(answer.liveRoleId, PLAIN_ID, 'an empty session follows the default in force')
@@ -435,7 +434,7 @@ await check('a session that has spoken is never marked as empty', async () => {
     config: { defaultRole: PLAIN_ID }
   })
   await writeSessionLog(dir, 'session-used', [...CREATION_LOG, '{"type":"user/message"}', '{"type":"assistant/message"}'])
-  await app.fire('session/created', { id: 'session-used', seq: 6 })
+  await app.fire('session/created', { id: 'session-used', header: { delegationDepth: 0 }, seq: 6 })
   await new Promise((resolve) => setTimeout(resolve, 60))
   assert.equal((await readMemory(stateFile)).isBlank('session-used'), false, 'a spoken session keeps its own role')
   assert.equal((await askSession(surface, 'session-used')).liveRoleId, ROLE_ID, 'and answers with it')
@@ -444,7 +443,7 @@ await check('a session that has spoken is never marked as empty', async () => {
 await check('/role none is never reclaimed, even while empty', async () => {
   const { app, surface, stateFile, dir } = await scenario({ seed: { 'session-none': null }, config: { defaultRole: ROLE_ID } })
   await writeSessionLog(dir, 'session-none')
-  await app.fire('session/created', { id: 'session-none', seq: CREATION_LOG.length })
+  await app.fire('session/created', { id: 'session-none', header: { delegationDepth: 0 }, seq: CREATION_LOG.length })
   await new Promise((resolve) => setTimeout(resolve, 60))
   assert.equal((await readMemory(stateFile)).isBlank('session-none'), false, 'an opt-out is a decision, not a gap')
   assert.equal((await askSession(surface, 'session-none')).liveRoleId, null, 'so it answers none')
@@ -453,7 +452,7 @@ await check('/role none is never reclaimed, even while empty', async () => {
 await check('an empty session that starts talking drops the marker', async () => {
   const { app, stateFile, dir } = await scenario({ seed: { 'session-will-talk': ROLE_ID }, config: { defaultRole: PLAIN_ID } })
   await writeSessionLog(dir, 'session-will-talk')
-  await app.fire('session/created', { id: 'session-will-talk', seq: CREATION_LOG.length })
+  await app.fire('session/created', { id: 'session-will-talk', header: { delegationDepth: 0 }, seq: CREATION_LOG.length })
   await settle(async () => (await readMemory(stateFile)).isBlank('session-will-talk'), 'the marker to appear')
   // It talks: the log grows a conversation, and the next model step must stop
   // treating the session as empty.
@@ -627,7 +626,7 @@ await check('a role picked before the first message survives it', async () => {
   // The log lives in `session-<id>`; the probe strips one prefix, so the id here
   // already carries it.
   await writeSessionLog(dir, sessionId)
-  await app.fire('session/created', { id: sessionId, seq: CREATION_LOG.length })
+  await app.fire('session/created', { id: sessionId, header: { delegationDepth: 0 }, seq: CREATION_LOG.length })
   await settle(async () => (await readMemory(stateFile)).isBlank(sessionId), 'the session to be marked empty')
   const picker = fakeAgent(sessionId, { seq: 1 })
   const roleCommand = app.commands.find((spec) => spec.name === 'role')
@@ -797,10 +796,47 @@ await check('a log full of commands is still an empty session', async () => {
   }, 'the command-only session to take the new default')
 })
 
+await check('an rc.1-shaped blank root still follows the default', async () => {
+  const { app, stateFile, dir, surface } = await scenario({ config: { defaultRole: ROLE_ID } })
+  await writeSessionLog(dir, 'session-rc1-blank-root')
+  await app.fire('session/created', {
+    id: 'session-rc1-blank-root',
+    header: { delegationDepth: 0 },
+    seq: CREATION_LOG.length
+  })
+  await settle(async () => (await readMemory(stateFile)).isBlank('session-rc1-blank-root'), 'the rc.1 root blank marker')
+  assert.equal((await askSession(surface, 'session-rc1-blank-root')).liveRoleId, ROLE_ID)
+})
+
+await check('an rc.1-shaped session with header.parentSession is never marked blank', async () => {
+  const { app, stateFile, dir } = await scenario({ config: { defaultRole: ROLE_ID } })
+  await writeSessionLog(dir, 'session-rc1-parent-child')
+  await app.fire('session/created', {
+    id: 'session-rc1-parent-child',
+    header: { parentSession: 'session-parent' },
+    seq: CREATION_LOG.length
+  })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.isBlank('session-rc1-parent-child'), false, 'a child with header lineage must not be marked blank')
+})
+
+await check('an rc.1-shaped session with only delegationDepth/origin is never marked blank', async () => {
+  const { app, stateFile, dir } = await scenario({ config: { defaultRole: ROLE_ID } })
+  await writeSessionLog(dir, 'session-rc1-depth-child')
+  await app.fire('session/created', {
+    id: 'session-rc1-depth-child',
+    header: { delegationDepth: 1, origin: 'subagent' },
+    seq: CREATION_LOG.length
+  })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const memory = await readMemory(stateFile)
+  assert.equal(memory.isBlank('session-rc1-depth-child'), false, 'delegation depth or subagent origin must not be marked blank')
+})
+
 if (problems.length > 0) {
   console.error(`\nverify-blank-default: ${problems.length} check(s) failed`)
   for (const problem of problems) console.error(`  - ${problem}`)
   process.exit(1)
 }
-console.log('verify-blank-default: all 29 checks hold')
-
+console.log('verify-blank-default: all 32 checks hold')

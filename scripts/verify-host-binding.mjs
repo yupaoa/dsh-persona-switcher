@@ -134,6 +134,32 @@ const agentWith = (prompt, id = 'session-1') => ({
   }
 })
 
+/**
+ * An agent whose context records effects the way Cordis does: the returned
+ * disposer removes what the effect registered, and disposing the agent removes
+ * every effect it owns. Real DSH 0.4 agents expose `agent.ctx.effect`.
+ */
+const agentWithEffects = (prompt, id = 'session-1') => {
+  const agent = agentWith(prompt, id)
+  const effects = []
+  agent.effects = effects
+  agent.ctx.effect = (run, label) => {
+    const cleanup = run()
+    let live = true
+    const dispose = () => {
+      if (!live) return
+      live = false
+      if (typeof cleanup === 'function') cleanup()
+    }
+    effects.push({ label, dispose })
+    return dispose
+  }
+  agent.disposeEffects = () => {
+    for (const effect of [...effects].reverse()) effect.dispose()
+  }
+  return agent
+}
+
 const problems = []
 const check = (label, run) => {
   try {
@@ -365,6 +391,40 @@ check('a new agent for the same session does not claim to carry the old role', (
   assert.equal(bindings.isLive(replacement), true, 'the re-install must land in the agent\'s own scope')
   assert.equal(second.sections.get(PERSONA_SECTION), ROLE_A.persona)
   assert.equal(first.sections.has(PERSONA_SECTION), false, 'the superseded scope must be released')
+})
+
+check('an installed persona is owned by the agent effect scope', () => {
+  const prompt = scopedPrompt()
+  const agent = agentWithEffects(prompt)
+  const bindings = createPersonaBindings()
+  bindings.install(agent, ROLE_A)
+  assert.equal(agent.effects.length, 1, 'the persona registration must be wrapped in one agent effect')
+  assert.equal(agent.effects[0].label, 'persona-switcher:persona')
+  assert.equal(prompt.sections.get(PERSONA_SECTION), ROLE_A.persona)
+  agent.disposeEffects()
+  assert.equal(prompt.sections.has(PERSONA_SECTION), false, 'disposing the agent scope must remove the persona')
+  assert.equal(prompt.sections.get(DEPLOYMENT_SECTION), DEPLOYMENT_PREFIX, 'the deployment prefix stays')
+})
+
+check('disposeAll releases roles and no-role sections owned by the plugin', () => {
+  const complaints = []
+  const firstPrompt = scopedPrompt()
+  const secondPrompt = scopedPrompt()
+  const first = agentWithEffects(firstPrompt, 'session-1')
+  const second = agentWithEffects(secondPrompt, 'session-2')
+  const bindings = createPersonaBindings({ warn: (message) => complaints.push(message) })
+  bindings.install(first, ROLE_A)
+  bindings.ensureNone(second)
+  assert.equal(firstPrompt.sections.has(PERSONA_SECTION), true)
+  assert.equal(secondPrompt.sections.has(PERSONA_SECTION), true)
+  assert.equal(bindings.disposeAll(), true)
+  assert.equal(firstPrompt.sections.has(PERSONA_SECTION), false, 'a bound role must be withdrawn on unload')
+  assert.equal(secondPrompt.sections.has(PERSONA_SECTION), false, 'a no-role section must be withdrawn on unload')
+  assert.equal(bindings.roleOf(first), undefined)
+  assert.equal(bindings.roleIdOfSession('session-1'), undefined)
+  assert.equal(bindings.size, 0)
+  assert.equal(bindings.disposeAll(), false, 'a second plugin cleanup is harmless')
+  assert.deepEqual(complaints, [])
 })
 
 if (problems.length > 0) {

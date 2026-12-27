@@ -13,7 +13,7 @@ DeepSeek Harness 的人设切换插件：把一个角色的性格、语气、称
 
 [English](README.en.md) · **中文**
 
-> **环境要求**：DSH `>= 0.2.0-rc.1`。每个版本改了什么，见 [CHANGELOG.md](CHANGELOG.md)。
+> **环境要求**：DSH `>=0.4.0-rc.1 <0.5.0-0`。每个版本改了什么，见 [CHANGELOG.md](CHANGELOG.md)。
 
 **这份说明分两半**：前半讲**怎么用**，完全不需要懂编程；后半讲**原理、权限、安装卸载**，
 是给管理员和开发者看的。第一次用，看到「常见问题」就够用了。
@@ -244,8 +244,8 @@ description: 温柔高效的鲸御姐，是主人的女仆
 - 一条 `/role` 斜杠命令；`exposeTool: true` 时一个 `role_probe` 工具；
 - 浏览器侧：一个设置页 section（id 固定 `persona-switcher`，`order: 15`）+ 若干 `ps-` 前缀样式（锚定在 `.dsh-panel.ps-page`，不污染宿主 UI）；
 - 输入栏另有独立的 `conversation.input.left` 条目（id `persona-switcher-picker`、order `10`），
-  及仅在打开时出现的菜单 portal。样式限于 `ps-composer-*`；不替换权限、表情或模型槽位，不改输入草稿；
-- 浏览器侧还有一个**独立的 React root**（挂在 `<body>` 下的 `#dsh-persona-switcher-mascot-dock`）承载吉祥物，
+  及仅在打开时出现的菜单（渲染在该组件自己的 DOM 子树里，不向 `document.body` 挂 portal）。样式限于 `ps-composer-*` 且随组件卸载；不替换权限、表情或模型槽位，不改输入草稿；
+- 浏览器侧的吉祥物注册在 `shell.overlay` 插槽中（`#dsh-persona-switcher-mascot-dock` 由该槽位组件渲染，不再自建 React root 或直接挂到 `<body>`），
   它只读宿主的 `sidebarRight.mounted` 快照来知道「现在看着哪个会话」，**从不写入该服务**；
   开关、大小与动画偏好存在 `localStorage` 的 `dsh-persona-switcher:mascot-*` 下（仅本机、不上传）；
 - `announceRoleChange: true`（默认）时，切换后往该会话注入一条 `<system-reminder>Role change: …`
@@ -310,7 +310,7 @@ description: 温柔高效的鲸御姐，是主人的女仆
 
 ## 安装与卸载
 
-要求：DeepSeek Harness `>= 0.2.0-rc.1`，Node.js `^22.19.0 || >=24.0.0`（随宿主）。
+要求：DeepSeek Harness `>=0.4.0-rc.1 <0.5.0-0`，Node.js `^24.22.3 || >=26.13.1`（随宿主）。
 
 `dsh plugin add` 会把参数原样透传给 `pnpm add`，所以下面三种写法都可用。
 
@@ -390,7 +390,7 @@ surface 节点、system 节点清单（seq + 字符数 + surfaceOp）、上一�
 
 ## 兼容性
 
-- DSH `>= 0.2.0-rc.1`；
+- DSH `>=0.4.0-rc.1 <0.5.0-0`；
 - 依赖注入 `commands` / `systemPrompt` / `tools`（peer 全部 optional）；`settings` 与宿主
   `agentPresets` 只是可选读，后者仅用于 `role_probe` 的诊断输出。
 - 与 `dsh-role-switcher` 等其它人设/能力插件互不影响：本插件不注册 preset，也不占用角色 id。
@@ -399,6 +399,19 @@ surface 节点、system 节点清单（seq + 字符数 + surfaceOp）、上一�
   翻纸动画只动 `transform` 与 `opacity`（不触发布局、不加阴影），吉祥物**不监听 `keydown`**
   （Esc 留给别的插件用）、**不注册 `contextmenu` 拦截**（右键仍出系统菜单）、
   也**不往 `sidebarRight` 注册任何东西**——只读它的 `mounted` 快照。
+
+### 子代理会话
+
+插件只自动管理**根会话**的人设。DSH 把委派深度放在
+`session.header.delegationDepth` 与 `options.subagentDepth`，两者最大值为 0 才视为根会话。
+
+子代理的自动路径全部跳过：插件不安装逐会话人设、不套用默认角色、不写“无人设”提示、
+不把它标为空白会话，也不参与修改默认角色后的重算。子代理的提示由宿主提供，通常继承
+父代理的人设；父会话之后再用 `/role` 切换，插件不会主动回写已经存在的子代理。
+
+注意一个边角：`/role` 命令是显式操作，**没有根会话保护**。如果子代理能执行
+`/role <id>`（例如经 `role_probe` 转执行），插件会直接给这个子代理安装人设，并把它
+记入该子代理自己的会话状态；`/role none` 同理。自动路径跳过不等于禁止显式命令。
 
 ## 开发
 
@@ -421,10 +434,11 @@ npm run test:browser  # 需要浏览器：在真实 Chromium 里跑菜单调度�
 > `install-desktop.mjs` 因此自己把构建产物同步过去，并**逐字节校验**版本与 `lib/` 关键文件，
 > 全部一致才打 `PASS`。**host 侧改完要完全重启 DSH**（刷新不够）。
 
-（`npm test` 实际串起 7 个脚本：`simulate-client`、`verify-host-binding`、`verify-session-state`、
-`verify-created-bind`、`verify-role-notice`、`verify-mascot`、`verify-mascot-client`；
+（`npm test` 实际串起 10 个脚本：`simulate-client`、`verify-host-binding`、`verify-session-state`、
+`verify-atomic-file`、`verify-created-bind`、`verify-blank-default`、`verify-role-notice`、
+`verify-role-picker`、`verify-mascot`、`verify-mascot-client`；
 `prepublishOnly` 会把它们全跑一遍。其中 `verify-mascot-client` 在 Node 里驱动真实组件——
-自建 hooks 宿主跑组件本身，挂载接线对着真 React root 验——所以吉祥物的四条件、拖拽、总开关、
+自建 hooks 宿主跑组件本身，并用槽位注册替身验证挂载接线——所以吉祥物的四条件、拖拽、总开关、
 尺寸与位置重置都不需要开浏览器就能回归。）
 
 改完 `src/client/index.jsx` **必须重新 `npm run build` 并提交 `lib/client.js`**：

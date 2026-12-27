@@ -15,7 +15,7 @@ with a different voice, hands still on the same work.
 
 **English** · [中文](README.md)
 
-> **Requirements**: DSH `>= 0.2.0-rc.1`. For what changed in each version, see
+> **Requirements**: DSH `>=0.4.0-rc.1 <0.5.0-0`. For what changed in each version, see
 > [CHANGELOG.md](CHANGELOG.md).
 
 **This page comes in two halves**: the first explains **how to use it** and needs no programming
@@ -299,10 +299,12 @@ credential file.** Everything else happens only in memory.
 - Browser side: one settings-page section (id fixed as `persona-switcher`, `order: 15`) + a number
   of `ps-` prefixed styles (anchored on `.dsh-panel.ps-page`, never polluting the host UI);
 - The input bar also has a separate `conversation.input.left` entry (id `persona-switcher-picker`,
-  order `10`), plus a menu portal that only exists while open. Styles stay within `ps-composer-*`;
-  it replaces no permission, emoji or model slot and does not change the input draft;
-- The browser side also carries the mascot in a **separate React root** (mounted at
-  `#dsh-persona-switcher-mascot-dock` under `<body>`); it reads the host's `sidebarRight.mounted`
+  order `10`), plus a menu that only exists while open and renders inside the component's own
+  DOM subtree, never as a portal to `document.body`. Styles stay within `ps-composer-*` and
+  unmount with the component; it replaces no permission, emoji or model slot and does not change the input draft;
+- The browser side registers the mascot in the `shell.overlay` slot
+  (`#dsh-persona-switcher-mascot-dock` is rendered by that slot component — no private React root
+  and no direct mount under `<body>`); it reads the host's `sidebarRight.mounted`
   snapshot only to know "which conversation is in view" and **never writes to that service**;
   switch, size and animation preferences live in `localStorage` under
   `dsh-persona-switcher:mascot-*` (this machine only, never uploaded);
@@ -381,7 +383,7 @@ installed**.
 
 ## Install and uninstall
 
-Requirements: DeepSeek Harness `>= 0.2.0-rc.1`, Node.js `^22.19.0 || >=24.0.0` (comes with the
+Requirements: DeepSeek Harness `>=0.4.0-rc.1 <0.5.0-0`, Node.js `^24.22.3 || >=26.13.1` (comes with the
 host).
 
 `dsh plugin add` passes its arguments straight through to `pnpm add`, so all three forms below
@@ -471,7 +473,7 @@ restart needed.
 
 ## Compatibility
 
-- DSH `>= 0.2.0-rc.1`;
+- DSH `>=0.4.0-rc.1 <0.5.0-0`;
 - Injects `commands` / `systemPrompt` / `tools` (all peers optional); `settings` and the host's
   `agentPresets` are only read optionally, the latter solely for `role_probe`'s diagnostic output.
 - Independent of other persona/capability plugins such as `dsh-role-switcher`: this plugin
@@ -483,6 +485,24 @@ restart needed.
   no `keydown`** (Esc is left to other plugins), **registers no `contextmenu` interception**
   (right-click still opens the system menu), and **registers nothing with `sidebarRight`** — it
   only reads its `mounted` snapshot.
+
+### Subagent sessions
+
+The plugin automatically manages only **root sessions**. DSH records delegation depth in
+`session.header.delegationDepth` and `options.subagentDepth`; an agent is a root only when the
+maximum of the two is 0.
+
+Every automatic path skips delegated children: the plugin installs no per-session persona
+section, does not apply the default role, adds no explicit "no role" notice, does not mark the
+session blank, and does not include it in reconciliation after a default-role change. The
+child's prompt is supplied by the host and normally inherits the parent agent's persona. If the
+parent later switches with `/role`, the plugin does not push that change back to an already
+existing child.
+
+One edge case matters: the `/role` command is an explicit operation and has **no root-session
+guard**. If a child can run `/role <id>` (for example through `role_probe`), the plugin installs
+that persona on the child and remembers it in the child session's own state; `/role none` works
+the same way. Skipping automatic paths is not a barrier against explicit commands.
 
 ## Development
 
@@ -508,12 +528,13 @@ npm run test:browser  # needs a browser: menu dispatch, keyboard focus and layou
 > by byte** that the version and the key files under `lib/` match, printing `PASS` only when all of
 > them do. **After changing the host side, restart DSH completely** (refreshing is not enough).
 
-(In fact `npm test` chains 7 scripts: `simulate-client`, `verify-host-binding`,
-`verify-session-state`, `verify-created-bind`, `verify-role-notice`, `verify-mascot`,
-`verify-mascot-client`; `prepublishOnly` runs all of them. Among them `verify-mascot-client` drives
-the real component inside Node — a hand-built hooks host runs the component itself, and the mount
-wiring is verified against a real React root — so the mascot's four conditions, dragging, master
-switch, size and position reset can all be regressed without opening a browser.)
+(In fact `npm test` chains 10 scripts: `simulate-client`, `verify-host-binding`,
+`verify-session-state`, `verify-atomic-file`, `verify-created-bind`, `verify-blank-default`,
+`verify-role-notice`, `verify-role-picker`, `verify-mascot`, `verify-mascot-client`;
+`prepublishOnly` runs all of them. Among them `verify-mascot-client` drives the real component
+inside Node — a hand-built hooks host runs the component itself, and a slot-registration double
+checks the mount wiring — so the mascot's four conditions, dragging, master switch, size and
+position reset can all be regressed without opening a browser.)
 
 After changing `src/client/index.jsx` **you must run `npm run build` again and commit
 `lib/client.js`**: CI rebuilds the artifact and compares it byte by byte

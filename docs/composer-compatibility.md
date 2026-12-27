@@ -16,18 +16,16 @@ root-scoped list, `settings.section.icon` as its inline list);
 dispatches through `remote.commands.execute`. `commandUi.decorate()`,
 `configForms` and `sidebarRight` are unchanged too.
 
-Two differences from the rc.1 notes are worth recording:
+Re-checked on 2026-12-27 against DSH **0.4.0-rc.1**: the same slot names,
+`session.command(line)`, `commandUi.decorate()`, `configForms` and
+`sidebarRight.mounted` remain available. The client half no longer loads
+`@deepseek-ai/dsh-client-ui-primitives` at runtime: controls and the form model
+are plugin-owned. The composer menu no longer portals to `document.body`, and
+the mascot registers in `shell.overlay` instead of mounting its own root.
 
-- `@deepseek-ai/dsh-client-ui-primitives` and `@deepseek-ai/dsh-client-ui-slots`
-  are no longer published as packages inside the Desktop runtime. The Web
-  frontend serves both from its shared module registry
-  (`dsh-web-frontend/dist/assets/index-*.js`), which is exactly what the official
-  `dsh-client-ui-*` bundles import too, so `lib/client.js` may keep them external
-  without declaring `dsh.client.external`.
-- `v0.2.2-rc.1/window-drag-regions` does not reach this profile: overlays above a
-  draggable title bar must declare `data-window-drag-exclude` on **macOS Desktop
-  only**; Windows and Web are explicitly unaffected. That rule becomes relevant
-  the mascot overlay is next exercised on a Mac.
+Version 0.6.0 narrows the supported host range to
+`>=0.4.0-rc.1 <0.5.0-0`; the older validation dates above are kept as
+history, not as supported-version claims.
 
 ## Native integration
 
@@ -57,7 +55,7 @@ Two differences from the rc.1 notes are worth recording:
   "Persona", otherwise it shows the role name or ID. A 1.5-second `/revision` poll
   detects command-driven changes without fetching persona prose every tick. Full
   reads every 15 seconds and on window focus also pick up renamed role files;
-  hosts without the counter and transient failures retry after 5 seconds. Hidden
+  an unavailable counter and transient failures retry after 5 seconds. Hidden
   documents skip requests, and unmount cancels pending results and timers.
 
 ## Checks
@@ -66,7 +64,7 @@ Two differences from the rc.1 notes are worth recording:
   startup binding, role notice and mascot suites, plus composer wiring / ID checks).
 - `npm run test:browser` using headless Edge: runs **the built client bundle**
   with React and actual SDK SlotCore. Local fixtures stand in for DSH services,
-  permission/meme/model controls and the settings form primitives.
+  permission/meme/model controls and the settings form services.
 - Browser assertions: additive slot ordering and disposal without disturbing the
   meme entry; settings toggle unmounts / remounts the cell, survives reload and
   follows another tab's `storage` event; name / ID search; live `null` precedence; separate conversation
@@ -82,5 +80,6 @@ Two differences from the rc.1 notes are worth recording:
 The fixture is an isolated regression environment, not a full desktop end-to-end
 test. The installed DSH profile was not modified or restarted, and no real
 conversation, model request, platform message or device interaction was used.
-Compatibility with other DSH versions relies on the same slot / session contracts;
-the settings shortcut has the explicit fallback above.
+Compatibility is limited to the slot / session contracts of the supported host
+range above; the settings shortcut shows a localized manual instruction when
+the runtime seam is unavailable.

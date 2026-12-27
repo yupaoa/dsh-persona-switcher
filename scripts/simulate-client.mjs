@@ -2,13 +2,14 @@
  * Simulate the web host for the persona-switcher client bundle:
  * - `window.__ModuleLoader__.load(...)` registrations
  * - seed-module `require` shims resolved from the real devDependencies
- *   (`react`, `react/jsx-runtime`, `@deepseek-ai/dsh-client-ui-primitives`)
+ *   (`react`, `react-dom`, `react/jsx-runtime`); loading the host UI
+ *   primitives package is a test failure
  * - a fake cordis ctx with `locale`, `configForms`, `slots`, `effect`
  * - a `fetch` polyfill for the role library loopback API
  *
- * The section registration is exercised with the REAL primitives under the
- * hood: SettingsFormModel binding, the form actions, the snapshot store
- * projection, and the scope subscription -> republish chain.
+ * The section registration is exercised through the plugin-owned
+ * SettingsFormModel: form actions, snapshot store projection, and the scope
+ * subscription -> republish chain.
  *
  * Usage: node scripts/simulate-client.mjs
  */
@@ -17,38 +18,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const react = await import('react')
-const reactDom = await import('react-dom')
 const jsxRuntime = await import('react/jsx-runtime')
-// The npm rc package's transitive deps are undeclared and its CSS modules
-// cannot load in Node, so the simulation uses a behavior-equivalent shim.
-const primitives = await import('./simulate-primitives.mjs')
-
-/**
- * The little of `react-dom/client` this simulation needs.
- *
- * The client half mounts the on-screen mascot through a React root of its own,
- * and that path cannot run here — there is no DOM, and this file's job is the
- * settings page (role library, form binding, scope subscription). So the shim
- * records the request and does nothing: enough for `apply(ctx)` to complete and
- * for the mascot to stay invisible, which is exactly what it is on a host with
- * no `sidebarRight` service.
- */
-let mountedRoot = null
-const reactDomClient = {
-  createRoot(container) {
-    mountedRoot = { container, rendered: null, unmounted: 0 }
-    globalThis.__simulatedRoot = mountedRoot
-    return {
-      render(element) {
-        mountedRoot.rendered = element
-      },
-      unmount() {
-        mountedRoot.unmounted += 1
-      }
-    }
-  }
-}
-/** A DOM stub just wide enough for `installMascot` to create its dock. */
+/** A DOM stub just wide enough to prove the plugin mounts no node of its own. */
 const fakeNode = (tag) => ({
   tagName: String(tag).toUpperCase(),
   id: '',
@@ -108,12 +79,14 @@ globalThis.window = {
 }
 
 const moduleCache = new Map()
+let primitivesLoads = 0
 function hostRequire(id) {
   if (id === 'react') return react
-  if (id === 'react-dom') return reactDom
   if (id === 'react/jsx-runtime') return jsxRuntime
-  if (id === 'react-dom/client') return reactDomClient
-  if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+  if (id === '@deepseek-ai/dsh-client-ui-primitives') {
+    primitivesLoads += 1
+    return {}
+  }
   if (registrations.has(id)) {
     const factory = registrations.get(id)
     const mod = { exports: {} }
@@ -137,6 +110,10 @@ const bundleExports = factory((dep) => hostRequire(dep))
 
 if (typeof bundleExports.apply !== 'function') throw new Error('apply missing')
 if (!Array.isArray(bundleExports.inject)) throw new Error('inject missing')
+if (primitivesLoads !== 0) {
+  console.error(`FAIL: the client bundle loaded @deepseek-ai/dsh-client-ui-primitives ${primitivesLoads} time(s); the host package must not be a runtime module`)
+  process.exit(1)
+}
 console.log('inject:', JSON.stringify(bundleExports.inject))
 
 // ---- fake host services ----
@@ -160,6 +137,7 @@ const locale = {
 const scopeValue = { defaultRole: '', exposeTool: true }
 const scopeSubscribers = new Set()
 const writes = []
+let refuseSet = null
 const scope = {
   getSnapshot() {
     return {
@@ -177,6 +155,10 @@ const scope = {
     return () => scopeSubscribers.delete(listener)
   },
   async set(field, value) {
+    if (refuseSet !== null && refuseSet.field === field) {
+      refuseSet = null
+      return false
+    }
     writes.push({ op: 'set', field, value })
     scopeValue[field] = value
     for (const listener of scopeSubscribers) listener()
@@ -284,10 +266,16 @@ const ctx = {
   slots: {
     inject(slotName, registerFn) {
       registered.push({ slotName, registerFn })
+      const dispose = registerFn()
+      return typeof dispose === 'function' ? dispose : () => {}
     },
     register(options, component) {
-      sectionEntries.push({ ...options, component })
-      return options
+      const entry = { ...options, component }
+      sectionEntries.push(entry)
+      return () => {
+        const at = sectionEntries.indexOf(entry)
+        if (at >= 0) sectionEntries.splice(at, 1)
+      }
     }
   },
   inject(names, run) {
@@ -305,31 +293,20 @@ const ctx = {
 
 bundleExports.apply(ctx)
 
-/* ── The dock must survive a dispose + re-install ──────────────────────────
- * This is the failure that reached a real machine: the mascot disappeared, the
- * dock was gone, no error was reported anywhere, and the settings page was
- * fine. The cause was the mascot effect being run twice — the first disposer
- * removed the dock node, and the second install then mounted a new React root
- * onto a node that the first root's deferred unmount was still queued to tear
- * down. Nothing in this suite ran install -> dispose -> install, so nothing
- * caught it.
- *
- * The deliverable the browser executes is `lib/client.js`, and this file is the
- * one place that applies it the way the host does, so the guard lives here.
+/* ── The mascot is a root-overlay slot entry owned by its effect ──────────
+ * DSH 0.4 asks plugins to contribute through slots instead of appending a
+ * second root to <body>. The registration must belong to the mascot effect:
+ * dispose removes the entry, and applying the row again registers it once.
  */
 {
-  const dockId = 'dsh-persona-switcher-mascot-dock'
-  // "is it still on the page", NOT "does getElementById know the id": this
-  // simulation's removeChild detaches a node but leaves it in the id map, so an
-  // id lookup alone reports a removed dock as present and the guard silently
-  // proves nothing. The real document behaves the same way for a detached node
-  // (getElementById only walks the tree), so parentNode is the honest test.
-  const dockOnPage = () => {
-    const node = domNodes.get(dockId)
-    return node !== undefined && node.parentNode !== null
+  const mascotEntries = () => sectionEntries.filter((entry) => entry.name === 'shell.overlay')
+  if (mascotEntries().length !== 1) {
+    console.error('FAIL: apply() did not register exactly one shell.overlay mascot entry')
+    process.exit(1)
   }
-  if (!dockOnPage()) {
-    console.error('FAIL: the mascot dock was never created by apply()')
+  const entry = mascotEntries()[0]
+  if (entry.id !== 'persona-switcher-mascot' || typeof entry.component !== 'function') {
+    console.error('FAIL: the mascot overlay entry has the wrong id or component')
     process.exit(1)
   }
   const mascotDisposer = effectDisposers.get('persona-switcher: mascot')
@@ -343,17 +320,21 @@ bundleExports.apply(ctx)
     console.error(`FAIL: the mascot disposer threw: ${error?.message}`)
     process.exit(1)
   }
-  if (!dockOnPage()) {
-    console.error('FAIL: disposing the mascot removed its dock node (a re-install will then race a dead root)')
+  if (mascotEntries().length !== 0) {
+    console.error('FAIL: disposing the mascot effect left its shell.overlay entry registered')
     process.exit(1)
   }
   // Install again, exactly as a re-applied effect does.
   bundleExports.apply(ctx)
-  if (domNodes.get(dockId) === undefined) {
-    console.error('FAIL: a re-install left no dock')
+  if (mascotEntries().length !== 1) {
+    console.error('FAIL: a re-install left the wrong number of mascot overlay entries')
     process.exit(1)
   }
-  console.log('mascot dock survives dispose + re-install')
+  if (globalThis.document.getElementById('dsh-persona-switcher-mascot-dock') !== null) {
+    console.error('FAIL: apply() appended a mascot dock directly to the DOM')
+    process.exit(1)
+  }
+  console.log('mascot slot registers, disposes, and re-registers cleanly')
 }
 
 /* ── The `/role` picker ────────────────────────────────────────────────────
@@ -446,7 +427,8 @@ bundleExports.apply(ctx)
 
 const sec = registered.find((r) => r.slotName === 'settings.section')
 if (!sec) throw new Error('settings.section not injected')
-const entry = sec.registerFn()
+const entry = sectionEntries.find((e) => e.name === 'settings.section' && e.id === 'persona-switcher')
+if (!entry) throw new Error('settings.section not registered by apply()')
 console.log(
   'register:',
   JSON.stringify({ name: entry.name, id: entry.id, order: entry.order, label: entry.label() })
@@ -459,7 +441,7 @@ if (entry.label() !== '人设切换') throw new Error('register label mismatch')
 // that match is what makes the shell drop its fallback gear for this section.
 const iconSlot = registered.find((r) => r.slotName === 'settings.section.icon')
 if (iconSlot === undefined) throw new Error('settings.section.icon not injected')
-const iconEntry = iconSlot.registerFn()
+const iconEntry = sectionEntries.find((e) => e.name === 'settings.section.icon' && e.id === 'persona-switcher')
 if (iconEntry?.name !== 'settings.section.icon') throw new Error('icon register name mismatch')
 if (iconEntry.id !== entry.id) throw new Error('the nav icon must reuse the section id')
 const iconRecord = sectionEntries.find((e) => e.name === 'settings.section.icon')
@@ -476,12 +458,12 @@ console.log('nav icon: settings.section.icon ok')
 
 const injected = entry.inject()
 // The composer adds its own list cell; it must not claim another plugin's cell.
-const composer = registered.find((r) => r.slotName === 'conversation.input.left')?.registerFn()
+const composer = sectionEntries.find((e) => e.name === 'conversation.input.left' && e.id === 'persona-switcher-picker')
 if (composer?.id !== 'persona-switcher-picker' || composer.order <= 5) {
   throw new Error('composer must coexist after dsh-meme in its own slot entry')
 }
 if (composer.inject('s2').sessionId !== 's2') throw new Error('composer lost its scoped session id')
-const actionKeys = ['edit', 'resetField', 'save', 'discard']
+const actionKeys = ['edit', 'save', 'discard']
 for (const key of actionKeys) {
   if (typeof injected[key] !== 'function') throw new Error(`inject missing form action ${key}`)
 }
@@ -507,6 +489,16 @@ state = store.getSnapshot()
 if (state.exposeTool !== false) throw new Error('exposeTool did not propagate to store')
 const toolWrite = writes.find((w) => w.field === 'exposeTool')
 if (toolWrite === undefined) throw new Error('exposeTool write not recorded')
+
+// A Host refusal resolves false. The switch must keep the accepted value and
+// surface the failure instead of pretending the write landed.
+scopeValue.exposeTool = true
+for (const listener of scopeSubscribers) listener()
+refuseSet = { field: 'exposeTool' }
+await injected.controller.setExposeTool(false)
+state = store.getSnapshot()
+if (state.exposeTool !== true) throw new Error('a refused exposeTool write was shown as applied')
+if (!state.exposeToolError) throw new Error('a refused exposeTool write must surface an error')
 
 // Editor lifecycle: open, patch, commit; POST /role then reload.
 injected.controller.edit(null)
@@ -564,18 +556,10 @@ state = store.getSnapshot()
 if (scopeValue.defaultRole !== 'teacher') throw new Error('form save did not write defaultRole')
 await injected.discard()
 
-// The mascot rides in this same bundle and mounts its own React root. On a host
-// with no `sidebarRight` service it stays invisible, but the dock and the root
-// must still be there — a bundle that forgot to install it would pass every
-// check above.
-if (mountedRoot === null) throw new Error('the mascot never created its root')
-if (mountedRoot.container.id !== 'dsh-persona-switcher-mascot-dock') {
-  throw new Error(`mascot dock id mismatch: ${mountedRoot.container.id}`)
-}
-if (mountedRoot.rendered === null) throw new Error('the mascot root rendered nothing')
-if (globalThis.document.getElementById('persona-switcher-mascot-style') === null) {
-  throw new Error('the mascot stylesheet was not installed')
-}
-console.log('mascot dock:', mountedRoot.container.id)
+// The mascot rides in the same bundle as a root overlay contribution, not as a
+// second React root appended to <body>.
+const finalMascot = sectionEntries.find((entry) => entry.name === 'shell.overlay')
+if (finalMascot === undefined) throw new Error('the mascot overlay entry is not registered')
+console.log('mascot overlay:', finalMascot.id)
 
 console.log('SIMULATION OK')

@@ -1,15 +1,13 @@
-import { createElement as h, useEffect, useRef, useState } from 'react'
-import { createRoot } from 'react-dom/client'
+import { Fragment, createElement as h, useEffect, useRef, useState } from 'react'
 
-import { API_BASE, installStyleOnce } from './shared.js'
+import { API_BASE } from './shared.js'
 
 /**
  * The persona mascot, browser half: the on-screen companion that shows the
  * current session's role artwork while a session is on screen.
  *
- * It lives under its own React root portalled onto `<body>` (the same shape the
- * wallpaper engine's pull-cord uses), so it is independent of the settings view
- * and floats above the conversation without occupying a slot.
+ * It registers into the frame's `shell.overlay` slot, so it floats over the
+ * whole application without appending a second React root to `<body>`.
  *
  * Coexistence with `dsh-plugin-wallpaper-engine` is a requirement, not a
  * nice-to-have — both plugins are expected on screen at once. Everything that
@@ -89,18 +87,14 @@ const REVISION_POLL_MS = 250
 /** Backoff after a failed role read, in ms. */
 const SESSION_RETRY_MS = 8000
 /**
- * The cycle used when `/revision` is missing (a 404 from an older host) or
- * unreadable. A normal outcome, not an error: the mascot then re-reads its role
- * on the slow cycle and still catches a live switch within a few seconds.
+ * Backoff when `/revision` is unreadable or the window is hidden. A transient
+ * outage slows the poll without tearing down the mascot.
  */
 const REVISION_SLOW_MS = 1500
 /** How often to re-probe for a `sidebarRight` service that is not up yet, in ms. */
 const PROBE_MS = 250
 /** How long to keep probing before falling back to "no seat", in ms (~1 min). */
 const PROBE_FOR_MS = 60000
-
-/** `true` while the standalone client module runs (no DOM ⇒ nothing to mount). */
-const hasDom = () => typeof document !== 'undefined' && document.body !== null
 
 /** Clamp `v` into `[lo, hi]`, tolerating an inverted range on a tiny viewport. */
 const clamp = (v, lo, hi) => Math.min(Math.max(lo, hi), Math.max(lo, v))
@@ -309,9 +303,8 @@ const positionFromStorage = (box) => {
 const api = async (path, signal) => {
   try {
     const response = await fetch(`${API_BASE}${path}`, { signal })
-    // A non-2xx is a real answer about this endpoint (an old host's 404 on
-    // /revision, say), so it is reported as a successful read with no value:
-    // the caller must NOT treat it as an outage and back off forever.
+    // A non-2xx is reported as a successful transport read with no value. Each
+    // caller validates the payload and applies its own backoff on absence.
     if (!response.ok) return { ok: true, value: null }
     return { ok: true, value: await response.json() }
   } catch {
@@ -620,13 +613,6 @@ const STYLE_TEXT = `
 `
 
 /**
- * Install the mascot stylesheet once. Guarded for the simulation harness (no
- * DOM) and idempotent across bundle re-execution; the rules are static, so
- * there is nothing to uninstall on dispose.
- */
-const installStyle = () => installStyleOnce(STYLE_ID, STYLE_TEXT)
-
-/**
  * The mascot itself: resolves the on-screen session's role, fetches its artwork
  * and keeps it draggable. Mounted only while the master switch is on, so every
  * effect here is also the definition of "the switch is off ⇒ no requests".
@@ -646,36 +632,8 @@ const PersonaMascot = (props) => {
    * nothing: it exists to re-run the role effect.
    */
   const [revision, setRevision] = useState(null)
-  /**
-   * `true` while the host answers the revision counter.
-   *
-   * Reported for diagnostics (and asserted in the harness) so "the mascot is
-   * slow because this host has no counter" is distinguishable from "the mascot
-   * is slow".
-   */
-  const [fast, setFast] = useState(false)
-  /** Last value published to `fast`, so a no-op poll does not re-render. */
-  const fastRef = useRef(false)
-  const reportFast = (value) => {
-    if (fastRef.current === value) return
-    fastRef.current = value
-    setFast(value)
-  }
   const nodeRef = useRef(null)
   const dragRef = useRef(null)
-  /**
-   * The role re-read cycle: fast when the host publishes a counter, slow when it
-   * does not, and slow while this window is hidden.
-   *
-   * Read through the ref, not the state variable: the poll effect is not re-run
-   * when `fast` changes, so a captured `fast` would keep a stale cadence — an
-   * old host's slow answer would arrive but the loop would carry on at full
-   * speed, and a downed host could never be backed off at all.
-   */
-  const pollMs = () => {
-    if (document.visibilityState === 'hidden') return REVISION_SLOW_MS
-    return fastRef.current ? REVISION_POLL_MS : REVISION_SLOW_MS
-  }
 
   // Condition b: a session seat is on screen. The service may not be registered
   // yet at boot (the wallpaper engine polls for the same reason), so a missing
@@ -737,9 +695,8 @@ const PersonaMascot = (props) => {
   // seat changed left the mascot showing the OLD role until the user left and
   // re-entered the conversation.
   //
-  // The cadence depends on the host: a host with the revision counter is polled
-  // every 250ms and this read follows a counter change immediately (`revision` is
-  // a dependency), while an older host without one falls back to a 1.5s cycle.
+  // This read polls every 250ms while the window is visible, and follows a
+  // counter change immediately (`revision` is a dependency).
   //
   // This also covers the reverse: `/role none` makes it stop, and a role whose
   // artwork the host no longer knows about stops with it.
@@ -760,6 +717,7 @@ const PersonaMascot = (props) => {
     let first = true
     /** `true` once a read has failed, so the cycle backs off instead of hammering. */
     let failing = false
+    const cadence = () => (document.visibilityState === 'hidden' ? REVISION_SLOW_MS : REVISION_POLL_MS)
     const load = async () => {
       const read = await api(`/session?session=${encodeURIComponent(String(seat))}`, controller.signal)
       if (cancelled || controller.signal.aborted) return
@@ -768,10 +726,9 @@ const PersonaMascot = (props) => {
       // `liveRoleId` is the role in force; `roleId` is the remembered choice.
       // They can disagree (a session inheriting the configured default has no
       // memory, and a failed memory write can leave a stale id behind), so the
-      // mascot draws the live one. An older host has only `roleId`; an explicit
-      // `liveRoleId: null` must not fall back to the memory.
-      const roleId =
-        payload === null ? null : Object.hasOwn(payload, 'liveRoleId') ? payload.liveRoleId : payload.roleId
+      // mascot draws the live one. An explicit `liveRoleId: null` means the
+      // deployment persona, not the remembered choice.
+      const roleId = payload?.liveRoleId
       const next = typeof roleId === 'string' && roleId !== '' ? roleId : null
       // Only a CHANGE republishes: an identical answer every cycle must not
       // re-render the mascot (and must not restart the artwork's fade). The
@@ -791,17 +748,15 @@ const PersonaMascot = (props) => {
         if (cancelled) return
         await load()
         if (cancelled) return
-        // `failing` is set by the read itself, so the backoff is reachable. The
-        // cadence is read from the ref, not from a captured `fast`, so a host
-        // that turns out to be an old one slows down without waiting for a
-        // revision change that a downed host could never send.
-        arm(failing ? SESSION_RETRY_MS : pollMs())
+        // `failing` is set by the read itself, so a failed request backs off and
+        // a hidden window polls slowly.
+        arm(failing ? SESSION_RETRY_MS : cadence())
       }, delay)
     }
     // Read immediately when the seat appears — arriving in a session must not
     // wait for a poll cycle — then keep asking on the current cycle.
     void load()
-    arm(pollMs())
+    arm(cadence())
     return () => {
       cancelled = true
       if (timer !== null) window.clearTimeout(timer)
@@ -816,8 +771,7 @@ const PersonaMascot = (props) => {
   // number MOVES, which re-runs the role read above through its dependency — so
   // a switch is picked up in one poll cycle rather than one role cycle.
   //
-  // A 404 means the host predates this endpoint. That is a normal answer, not a
-  // failure: the cadence drops to the slow one and the mascot keeps working.
+  // A failed or malformed read backs off to the slow cadence and retries.
   useEffect(() => {
     let cancelled = false
     let timer = null
@@ -833,15 +787,9 @@ const PersonaMascot = (props) => {
       try {
         const read = await api('/revision', undefined)
         if (cancelled) return false
-        // An unanswered read backs off; a 404 is an ANSWER (this host predates
-        // the endpoint) and only means the slow cycle, never a retry storm.
         if (!read.ok) return false
         const next = read.value === null ? null : Number(read.value.revision)
-        if (!Number.isFinite(next)) {
-          reportFast(false)
-          return true
-        }
-        reportFast(true)
+        if (!Number.isFinite(next)) return false
         if (last !== null && next !== last) setRevision(next)
         last = next
         return true
@@ -1281,115 +1229,51 @@ const MascotGate = (props) => {
   return h(PersonaMascot, { ...props, shown, onShown: setShown })
 }
 
-/**
- * The live mascot root, kept at module scope so a re-apply REUSES it.
- *
- * This is not an optimisation, it is a correctness fix. The host calls the
- * plugin's effect, and it may call it again (a reload, a re-apply, any host
- * that re-runs effects). The first version removed the dock on disposal, so the
- * second install created a NEW React root on the SAME node while the first
- * root's deferred unmount was still queued — and that deferred teardown then
- * deleted the shared node. The mascot vanished with no error anywhere: the dock
- * was gone, no exception was ever reported, and the settings page was fine,
- * which is exactly how it was reported from a real machine.
- *
- * So: the dock belongs to the module, not to one install. Install mounts into it
- * (or re-renders into the root that is already there), and disposal only unmounts
- * the CONTENT — it never removes the node.
- */
-let liveHost = null
-let liveRoot = null
+const noopOnShown = () => {}
 
 /**
- * Install the mascot under its own React root on `<body>`, reusing the dock and
- * the root across installs.
+ * Register the mascot as a frame-wide overlay owned by the host's slot system.
  *
- * The host is feature-detected (`react-dom` without `createRoot`, or a missing
- * `body`) so a minimal host or a mock stays safe: nothing is created and
- * nothing throws. Failure to render is contained — a mascot must never be able
- * to take the app down.
+ * The previous implementation created its own React root and appended a dock
+ * directly to `<body>`. DSH 0.4 asks plugins to contribute through slots
+ * instead: the owner keeps the overlay stack, unmounts our component on
+ * collapse or slot removal, and the style sheet lives inside that component's
+ * own subtree. The transparent dock id is kept because it is part of this
+ * plugin's namespaced styling, not a host contract.
  *
  * @param ctx - the browser plugin context.
  * @param t - the bound dictionary.
- * @returns a disposer that unmounts the mascot but leaves its dock in place, or
- *   `undefined` when the host offers no DOM to mount into.
+ * @returns the slot registration disposer, or `undefined` when the host has no
+ *   supporting slots service.
  */
 export const installMascot = (ctx, t) => {
-  if (!hasDom()) return undefined
-  if (typeof createRoot !== 'function') return undefined
-  if (typeof ctx?.effect !== 'function') return undefined
+  const slots =
+    ctx?.slots ??
+    (typeof ctx?.get === 'function' ? ctx.get('slots') : undefined)
+  if (typeof slots?.inject !== 'function' || typeof slots?.register !== 'function') return undefined
 
-  // Reuse the dock even if something outside this module removed it from the
-  // document: the node React is mounting into must stay the node that is on
-  // screen, and a stale `liveRoot` must not be handed a new container.
-  let host = liveHost
-  if (host === null || host.parentNode === null) {
-    host = document.getElementById(DOCK_ID)
-    if (host === null) {
-      host = document.createElement('div')
-      host.id = DOCK_ID
-    }
-    if (host.parentNode === null) document.body.appendChild(host)
-    liveHost = host
-    // The dock changed identity, so the old root (if any) is attached to a node
-    // that is no longer on screen. Drop the reference; a new root is created
-    // below. Re-mounting the old one here would mean two roots on the same node,
-    // which React refuses mid-render.
-    liveRoot = null
-  }
+  const MascotSlot = () =>
+    h(
+      Fragment,
+      null,
+      h('style', { key: 'style', id: STYLE_ID }, STYLE_TEXT),
+      h(
+        'div',
+        { key: 'dock', id: DOCK_ID },
+        h(MascotGate, { ctx, t, onShown: noopOnShown })
+      )
+    )
 
-  const root = liveRoot ?? createRoot(host)
-  try {
-    root.render(h(MascotGate, { ctx, t, onShown: () => {} }))
-  } catch (error) {
-    if (typeof ctx.logger?.warn === 'function') {
-      ctx.logger.warn('persona-switcher: mascot failed to mount', error)
-    }
-    // A render that threw synchronously is a broken mount, not a disposable one:
-    // leave nothing behind. `unmountLater` is what makes this safe to do here.
-    liveHost = null
-    liveRoot = null
-    unmountLater(root, host)
-    return undefined
-  }
-  liveRoot = root
-
-  installStyle()
-
-  // Content only. The node stays, with the root still attached, so the next
-  // install re-renders into it instead of racing an unmount of it.
-  return () => {
-    if (liveRoot === root) liveRoot = null
-    root?.unmount?.()
-  }
-}
-
-/**
- * Tear the mascot's root down, one task later.
- *
- * `root.unmount()` cannot run while React is rendering: when this plugin's
- * disposal races the mascot's own first commit, React refuses the synchronous
- * unmount ("Attempted to synchronously unmount a root while React was already
- * rendering") and leaves the root half-torn. A MACROTASK is what defers past it
- * — React's own work loop runs in microtasks, so `queueMicrotask` lands in the
- * middle of the very commit this is trying to avoid.
- *
- * @param root - the root to unmount.
- * @param host - the dock node to remove once the root is gone.
- */
-const unmountLater = (root, host) => {
-  const drop = () => {
-    try {
-      root?.unmount()
-    } catch {
-      /* already gone */
-    }
-    if (host.parentNode !== null) host.parentNode.removeChild(host)
-  }
-  const schedule = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
-    ? (fn) => window.setTimeout(fn, 0)
-    : (fn) => fn()
-  schedule(drop)
+  return slots.inject('shell.overlay', () =>
+    slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'persona-switcher-mascot',
+        order: 100
+      },
+      MascotSlot
+    )
+  )
 }
 
 /**

@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { loadOptions, loadRoleLabel, selectRole } from './role-picker.js'
 import { COMPOSER_EVENT, COMPOSER_KEY, readComposerShown } from './composer-preference.js'
 
@@ -12,13 +11,13 @@ export const nextRoleId = (roles) => {
 }
 
 /**
- * DSH 0.2.x keeps settings navigation in the sidebar.settings shared store.
+ * DSH 0.4 keeps settings navigation in the sidebar.settings shared store.
  * Its create() returns the shell's existing instance. Never call an exclusive
  * store factory or replace a slot: other plugins own their own entries.
  * Probe at click time so unload/reload cannot leave a stale navigation target.
  */
 export const openRoleLibrary = async (slots, card, t) => {
-  const entries = slots.entriesOfSlot?.('sidebar.settings') ?? slots.entries?.('sidebar.settings') ?? []
+  const entries = typeof slots?.entriesOfSlot === 'function' ? slots.entriesOfSlot('sidebar.settings') : []
   const store = entries[0]?.store
   const actions = typeof store === 'object' && store !== null ? store.create?.()?.actions : undefined
   if (typeof actions?.openSection !== 'function') throw new Error(t('composerSettingsUnavailable'))
@@ -91,7 +90,8 @@ export function ComposerPicker({ sessionId, api, t, sessions, openLibrary }) {
         if (document.visibilityState === 'hidden') return
         // Changes through /role do not emit a client event. The cheap counter
         // avoids fetching persona prose every tick. Periodic full reads also
-        // notice renamed role files and support hosts without /revision.
+        // notice renamed role files, and an unavailable counter degrades to
+        // slower retries.
         const revision = await api('GET', '/revision').then((value) => value?.revision, () => undefined)
         if (force || revision === undefined || revision !== lastRevision || Date.now() - lastRead >= 15000) {
           const label = await loadRoleLabel(sessionId, api)
@@ -221,7 +221,7 @@ export function ComposerPicker({ sessionId, api, t, sessions, openLibrary }) {
   const query = search.trim().toLocaleLowerCase()
   const filtered = rows.filter((row) => `${row.label} ${row.detail}`.toLocaleLowerCase().includes(query))
   const moveFocus = (event) => {
-    // Portal events still bubble through the composer React tree. Keep search
+    // The popup now lives inside this component's own DOM subtree. Keep search
     // typing and Enter away from the host's draft/submission shortcuts.
     event.stopPropagation()
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Tab'].includes(event.key)) return
@@ -235,11 +235,12 @@ export function ComposerPicker({ sessionId, api, t, sessions, openLibrary }) {
     controls[(next + controls.length) % controls.length]?.focus()
   }
   return <>
+    <style>{STYLE}</style>
     <button type="button" className="ps-composer-trigger" ref={trigger} aria-haspopup="dialog"
       title={roleLabel ?? t('composerPersona')} aria-expanded={open}
       onPointerEnter={prefetch} onFocus={prefetch}
       onClick={() => setOpen(!open)}>{roleLabel ?? t('composerPersona')}</button>
-    {open && createPortal(<div className="ps-composer-popup" ref={popup} style={position}
+    {open && <div className="ps-composer-popup" ref={popup} style={position}
       role="dialog" aria-label={t('composerPersona')} onKeyDown={moveFocus}>
       <input ref={searchInput} value={search} onChange={(event) => setSearch(event.target.value)}
         placeholder={t('rolePickSearch')} aria-label={t('rolePickSearch')} />
@@ -261,17 +262,11 @@ export function ComposerPicker({ sessionId, api, t, sessions, openLibrary }) {
       </>}
       <button type="button" className="ps-composer-add" disabled={busy}
         onClick={() => run(openLibrary, false)}>＋ {t('composerAdd')}</button>
-    </div>, document.body)}
+    </div>}
   </>
 }
 
 export const installComposerPicker = (ctx, { api, t, card }) => {
-  ctx.effect(() => {
-    const style = document.createElement('style')
-    style.textContent = STYLE
-    document.head.appendChild(style)
-    return () => style.parentNode?.removeChild(style)
-  }, 'persona-switcher: composer style')
   ctx.inject(['sessions', 'slots'], (scope) => {
     const sessions = scope.get('sessions')
     const slots = scope.get('slots')

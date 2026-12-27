@@ -3,8 +3,7 @@ import React, { useSyncExternalStore } from 'react'
 import * as ReactDOM from 'react-dom'
 import * as ReactDOMClient from 'react-dom/client'
 import * as JSXRuntime from 'react/jsx-runtime'
-import * as modelPrimitives from '../simulate-primitives.mjs'
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
+import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots/src/client/index.ts'
 import { nextRoleId, openRoleLibrary } from '../../src/client/composer-picker.jsx'
 
 const h = React.createElement
@@ -12,6 +11,7 @@ const entries = new Map()
 const core = new SlotCore()
 core.register({ name: 'root', children: {
   'sidebar.settings': { kind: 'single', scope: 'root' },
+  'shell.overlay': { kind: 'list', scope: 'root' },
   'conversation.input.left': { kind: 'list', scope: 'session' }
 } }, () => null)
 core.register({ name: 'conversation.input.left', id: 'meme-picker', order: 5 }, () => null)
@@ -114,23 +114,9 @@ const ctx = {
   },
   get: () => undefined
 }
-const primitives = {
-  ...modelPrimitives,
-  Button: ({ children, size, variant, ...props }) => h('button', props, children),
-  SettingsForm: ({ children }) => h('div', null, children),
-  SettingsValueField: () => null,
-  Switch: ({ checked, label, disabled, onChange }) => h('button', {
-    type: 'button',
-    role: 'switch',
-    'aria-checked': checked === true ? 'true' : 'false',
-    'aria-label': label,
-    disabled,
-    onClick: () => onChange?.(checked !== true)
-  }, checked === true ? '开' : '关')
-}
 window.__ModuleLoader__ = { load: ({ factory }) => {
   const deps = { react: React, 'react-dom': ReactDOM, 'react-dom/client': ReactDOMClient,
-    'react/jsx-runtime': JSXRuntime, '@deepseek-ai/dsh-client-ui-primitives': primitives }
+    'react/jsx-runtime': JSXRuntime }
   const plugin = factory((id) => deps[id])
   plugin.apply(ctx)
 } }

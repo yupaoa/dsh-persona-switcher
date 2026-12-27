@@ -11,8 +11,8 @@ cd dsh-persona-switcher
 npm install
 ```
 
-Requirements: Node.js 22.19+ or 24+, and a DSH installation to test against
-(`>= 0.2.0-rc.1`).
+Requirements: Node.js `^24.22.3 || >=26.13.1`, and a DSH installation to test
+against (`>=0.4.0-rc.1 <0.5.0-0`).
 
 ## Layout
 
@@ -23,7 +23,6 @@ Requirements: Node.js 22.19+ or 24+, and a DSH installation to test against
 | `lib/client.js` | **Build artifact** of `src/client/index.jsx`. Committed on purpose — do not hand-edit. |
 | `scripts/build-client.mjs` | Bundles `src/client/index.jsx` into `lib/client.js` with esbuild. Reads the module id from `package.json`. |
 | `scripts/simulate-client.mjs` | Loads the built bundle against a stub host and asserts registration, slot injection and CRUD behaviour. |
-| `scripts/simulate-primitives.mjs` | Dependency-free stub of `@deepseek-ai/dsh-client-ui-primitives`, so the simulation runs without a DSH install. |
 | `scripts/verify-bundle.mjs` | Guards the invariants in "Hard rules" below. |
 | `cordis.patch.yml` | The bundle patch that provides the single host-plane row. |
 
@@ -94,13 +93,14 @@ breaks existing user configs — don't.
 
 ## Adding UI
 
-`src/client/index.jsx` only uses primitives that are known to exist in the
-installed `@deepseek-ai/dsh-client-ui-primitives`: `Button`, `SettingsForm`,
-`SettingsFormModel`, `SettingsValueField`, `Switch` and `settingsTextField`.
-The host injects its own copy of that package, which may be older than the one
-you have installed, so a newly added primitive can work locally and break for
-users. If you need something new, either keep it inside this bundle or check
-what the shipped host version exports first.
+The settings page owns its controls and staged form model:
+`src/client/ui-controls.jsx` provides the `Button` and `Switch` this plugin
+renders, and `src/client/form-model.js` provides `SettingsFormModel` and
+`settingsTextField`. Do not import `@deepseek-ai/dsh-client-ui-primitives` or
+another `@deepseek-ai/dsh-client-*` package as a runtime module — DSH 0.4's
+Client guidance forbids it, and `dsh.client.inject` only orders activation.
+`SettingsFormModel.publish()` here is this plugin's own public notifier, not
+the host primitive's private method.
 
 Styling goes into the `STYLE_TEXT` stylesheet in the same file. Every selector
 is anchored to `.dsh-panel.ps-page` and every class is `ps-`prefixed so the
@@ -110,11 +110,17 @@ CSS variables with fallbacks — use those rather than hard-coded colours.
 The composer lives in `src/client/composer-picker.jsx`, registered as the independent
 `persona-switcher-picker` cell of `conversation.input.left` (`order: 10`, after
 `dsh-meme`'s `order: 5`). Its stylesheet is scoped to `ps-composer-*` and removed
-on disposal; its menu uses a portal to avoid composer clipping. Session IDs come
+on disposal; its menu renders inside the component's own subtree and uses fixed
+positioning rather than a portal to `document.body`. Session IDs come
 from the slot's injection, not a global active-session lookup. The command picker
 and composer share the options loader and `/role` dispatch in `role-picker.js`.
 
-Settings navigation is a guarded compatibility seam: the active `sidebar.settings`
+The mascot registers in the root-scoped `shell.overlay` slot
+(`persona-switcher-mascot`), and renders both its dock and stylesheet inside
+that slot component. Do not mount a second React root or append a dock to
+`document.body`.
+
+Settings navigation is a guarded runtime seam: the active `sidebar.settings`
 entry's shared store returns the shell's existing instance, whose `openSection`
 action opens `persona-switcher`. Do not call exclusive store factories or replace
 the shell entry. If this face changes, show the manual settings path instead.

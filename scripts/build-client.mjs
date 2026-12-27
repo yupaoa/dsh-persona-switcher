@@ -2,9 +2,8 @@
  * Build the web client bundle.
  *
  * Bundles `src/client/index.jsx` with esbuild (browser platform, CJS output;
- * `react`, `react/jsx-runtime`, `react-dom`, `react-dom/client` and
- * `@deepseek-ai/dsh-client-ui-primitives` stay external — the host injects them
- * at runtime) and wraps the result in the
+ * `react`, `react/jsx-runtime`, `react-dom` and `react-dom/client` stay
+ * external — the host injects them at runtime) and wraps the result in the
  * `window.__ModuleLoader__.load({ id, factory })` shell the DeepSeek Harness
  * web host expects.
  *
@@ -57,8 +56,7 @@ await build({
     'react',
     'react-dom',
     'react-dom/client',
-    'react/jsx-runtime',
-    '@deepseek-ai/dsh-client-ui-primitives'
+    'react/jsx-runtime'
   ],
   outfile: tmp,
   // The settings page shows the running build's version. Injecting it here keeps

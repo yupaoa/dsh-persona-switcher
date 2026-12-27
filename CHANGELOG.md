@@ -4,6 +4,47 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-27
+
+### Compatibility
+
+- **适配 DSH 0.4.0-rc.1 的父子会话形状。** 委派深度改为同时读取
+  `session.header.delegationDepth` 与 `options.subagentDepth` 并取最大值；
+  `markBlank` 改从 `session.header` 识别 `parentSession`、`delegationDepth` 与
+  `origin: 'subagent'`。原先所有 0.4 子代理都会被当成根会话，可能被套上默认角色或
+  “无人设”提示；`session/created` 也可能把带血缘的会话误记为空白。
+- **支持范围收紧为 `engines.dsh: >=0.4.0-rc.1 <0.5.0-0`**，可选 `dsh-tools` peer
+  同步收紧到同一范围；不再声明支持 0.2.x / 0.3.x；
+  Client 开发依赖对齐到 `0.4.0-rc.1`（测试用 `cordis` 对齐到 `4.3.0`）。
+
+### Changed
+
+- **设置页不再依赖宿主 UI primitives 模块。** 新增 `src/client/ui-controls.jsx`
+  与 `src/client/form-model.js`，在插件自己的命名空间下提供原有 Button / Switch
+  和同语义的 staged form model；`publish()` 改为插件自己的公开方法，不再调用宿主
+  的私有实现。外观与交互保持原样。
+- **遵循 slot-only UI 规范。** 吉祥物改为 `shell.overlay` 槽位组件，不再自建 React
+  root 或向 `<body>` 追加节点；输入框角色菜单改为组件内渲染，不再 portal 到
+  `document.body`；样式由对应组件持有并随组件卸载。
+
+### Fixed
+
+- 单会话人设 section 注册改为 `agent.ctx.effect` 拥有，并在插件卸载时一并清理，
+  热重载/禁用后不再残留旧人设。
+- `exposeTool` 开关写入返回 `false` 时保留宿主已接受的值并显示失败，不再静默当作成功。
+
+### Removed
+
+- 移除对 DSH 0.2 / 0.3 旧形状的兼容分支：`agent.depth`、顶层
+  `session.parentSession`、`slots.entries` 回退、无 `settings.section.icon` 宿主的异常兜底、
+  `/session` 缺少 `liveRoleId` 时的 `roleId` 回退，以及无 `/revision` 端点的慢速轮询回退。
+  测试夹具同步改用 0.4 的 header / `liveRoleId` / counter 形状，并删除只测旧宿主的回归。
+- 删除已无调用方的 `scripts/simulate-primitives.mjs`、输入框 fixture 的旧 primitives 注入
+  与模拟器中的旧 React root 替身；移除不再被导入的 `dsh-client-ui-primitives`、
+  `dsh-client-locale`、`dsh-client-ui-settings` 与 `clsx` 开发依赖。
+- 保留升级保护：已持久化的 `sessions.json`、角色目录、配置键、旧空白标记与默认角色
+  对账逻辑不变，旧版本写下的用户数据仍可读取和迁移。
+
 ## [0.5.0] - 2026-12-13
 
 ### Changed

@@ -1,13 +1,8 @@
 import { createElement, useEffect, useState } from 'react'
-import {
-  Button,
-  SettingsForm,
-  SettingsFormModel,
-  Switch,
-  settingsTextField
-} from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Switch } from './ui-controls.jsx'
+import { SettingsFormModel, settingsTextField } from './form-model.js'
 import { installMascot } from './mascot.jsx'
-import { API_BASE, installStyleOnce } from './shared.js'
+import { API_BASE } from './shared.js'
 import { STAR_AVATAR } from './star-avatar.js'
 import { installRolePicker } from './role-picker.js'
 import { installComposerPicker, nextRoleId } from './composer-picker.jsx'
@@ -50,8 +45,9 @@ import {
  * cards, label-left/control-right rows — the same vocabulary the wallpaper
  * engine page uses): structure and styles live in this file, colors resolve
  * through the `--dsw-alias-*` theme tokens with local fallbacks, so the page
- * follows light/dark automatically. Only primitives proven in this host
- * cards are hand-rolled to avoid depending on newer primitive exports.
+ * follows light/dark automatically. Controls and the staged form model are
+ * owned by this plugin (ui-controls.jsx / form-model.js), not loaded from the
+ * host's UI-primitives package.
  */
 
 /** Dictionary namespace owned by this plugin. */
@@ -170,6 +166,8 @@ class PersonaSwitcherCardController {
   /** `true` while the editor stages a brand-new role (id still editable). */
   editingNew = false
   busy = false
+  /** Failure text for the role_probe toggle; kept apart from the role editor's error. */
+  exposeToolError = null
   /** Composer picker switch, mirrored from the client-side key. */
   composerShown = true
   /** Master mascot switch, mirrored from the client-side key. */
@@ -225,6 +223,7 @@ class PersonaSwitcherCardController {
       editing: this.editing === null ? null : { ...this.editing },
       editingNew: this.editingNew,
       busy: this.busy,
+      exposeToolError: this.exposeToolError,
       tab: this.tab,
       confirming: this.confirming,
       confirmingArt: this.confirmingArt,
@@ -387,13 +386,13 @@ class PersonaSwitcherCardController {
   /** Toggle the role_probe tool exposure through the volatile settings field. */
   async setExposeTool(value) {
     this.busy = true
-    this.error = null
+    this.exposeToolError = null
     this.form.publish()
     try {
-      await this.scope.set('exposeTool', value)
+      const accepted = await this.scope.set('exposeTool', value)
+      if (accepted === false) this.exposeToolError = this.t('saveFailed')
     } catch (error) {
-      this.error = error.message
-      this.form.publish()
+      this.exposeToolError = String(error?.message ?? error)
     } finally {
       this.busy = false
       this.form.publish()
@@ -459,8 +458,8 @@ class PersonaSwitcherCardController {
    * Flip the on-screen mascot master switch.
    *
    * The value is client-side (one browser, one screen), so it goes to
-   * `localStorage`, and the mascot — a separate React root in this same bundle —
-   * learns about it from the broadcast, not from a re-render of this page.
+   * `localStorage`, and the mascot — a `shell.overlay` entry in this same
+   * bundle — learns about it from the broadcast, not from a re-render of this page.
    */
   setMascotShown(value) {
     this.mascotShown = value === true
@@ -1309,6 +1308,111 @@ const STYLE_TEXT = `
   opacity: 0.72;
 }
 
+/* ── Owned controls: markup/behaviour copied from the host's Button and
+   Switch, renamed under the plugin prefix and kept on host theme tokens. ── */
+.dsh-panel.ps-page .ps-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  padding: 0 14px;
+}
+.dsh-panel.ps-page .ps-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+.dsh-panel.ps-page .ps-btn--md { height: 36px; }
+.dsh-panel.ps-page .ps-btn--sm {
+  height: 28px;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-sm);
+}
+.dsh-panel.ps-page .ps-btn--primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+}
+@media (hover: hover) {
+  .dsh-panel.ps-page .ps-btn--primary:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+  .dsh-panel.ps-page .ps-btn--ghost:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+  .dsh-panel.ps-page .ps-btn--outline:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+  .dsh-panel.ps-page .ps-btn--toolbar:hover:not(:disabled) {
+    background: var(--dsw-alias-button-tool-bar-hover);
+  }
+}
+.dsh-panel.ps-page .ps-btn--ghost:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+.dsh-panel.ps-page .ps-btn--outline {
+  border: 0.5px solid transparent;
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsh-button-outline-color, var(--dsw-alias-border-l3));
+}
+.dsh-panel.ps-page .ps-btn--toolbar {
+  background: var(--dsw-alias-button-tool-bar-fill);
+}
+.dsh-panel.ps-page .ps-btn__icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+}
+.dsh-panel.ps-page .ps-switch {
+  box-sizing: border-box;
+  position: relative;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-border-l3);
+  cursor: pointer;
+}
+.dsh-panel.ps-page .ps-switch[aria-checked='true'] {
+  background: var(--dsw-alias-brand-primary);
+}
+.dsh-panel.ps-page .ps-switch:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.dsh-panel.ps-page .ps-switch:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+.dsh-panel.ps-page .ps-switch__thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-label-primary-foreground);
+  transition: transform 120ms ease;
+}
+.dsh-panel.ps-page .ps-switch[aria-checked='false'] .ps-switch__thumb {
+  background: var(--dsw-alias-switch-thumb);
+}
+.dsh-panel.ps-page .ps-switch[aria-checked='true'] .ps-switch__thumb {
+  transform: translateX(16px);
+}
+
 /* ── Host chrome we adopt: the form's save footer sits at the card bottom,
    right-aligned; the failed note stays left. ── */
 .dsh-panel.ps-page .ps-form > div > div:last-child {
@@ -1335,13 +1439,6 @@ const STYLE_TEXT = `
   .dsh-panel.ps-page .ps-skel__lines i::after { animation: none; }
 }
 `
-
-/**
- * Install the page stylesheet once. Guarded for the simulation harness (no
- * DOM) and idempotent across bundle re-execution; the rules are static, so
- * there is nothing to uninstall on dispose.
- */
-const installStyle = () => installStyleOnce(STYLE_ID, STYLE_TEXT)
 
 /* ── Settings-nav icon ────────────────────────────────────────────────────
  * The shell's settings nav renders the `settings.section.icon` slot — a root,
@@ -1400,6 +1497,7 @@ const PersonaSwitcherSection = (props) => {
     editing,
     busy,
     error,
+    exposeToolError,
     exposeTool,
     tab,
     confirming,
@@ -1797,6 +1895,7 @@ const PersonaSwitcherSection = (props) => {
 
   return (
     <div className="dsh-panel ps-page">
+      <style id={STYLE_ID}>{STYLE_TEXT}</style>
       <header className="ps-head">
         <div>
           <div className="ps-head__titlerow">
@@ -1855,9 +1954,8 @@ const PersonaSwitcherSection = (props) => {
       </div>
 
       {/* Both panels stay mounted and are hidden instead. The general panel owns
-          the SettingsForm, and the host primitives discard a form's draft when it
-          unmounts — so switching to "Library" and back used to silently drop an
-          unsaved defaultRole edit. */}
+          the staged form, which discards its draft when disposed — so switching
+          to "Library" and back must not unmount it and drop an unsaved edit. */}
       <div
         className="ps-panel"
         role="tabpanel"
@@ -1983,6 +2081,12 @@ const PersonaSwitcherSection = (props) => {
                   onChange={(value) => controller.setExposeTool(value)}
                 />
               </div>
+              {exposeToolError !== null && (
+                <p className="ps-error" role="alert">
+                  <span aria-hidden="true">⚠</span>
+                  <span>{exposeToolError}</span>
+                </p>
+              )}
             </div>
           </section>
           <section className="ps-card">
@@ -2133,7 +2237,6 @@ export function apply(ctx) {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'persona-switcher: dictionaries')
   // The picker needs the dictionaries above, so it is installed after them.
   installRolePicker(ctx, { api, t })
-  installStyle()
   // The mascot rides in this same bundle: the loader allows exactly one factory
   // per package (a second entry point is fatal), so it is imported and installed
   // here rather than built as its own bundle.
@@ -2160,15 +2263,10 @@ export function apply(ctx) {
   )
   // The nav mark rides the documented slot, keyed by the SAME id as the section
   // above so the shell renders it in place of its fallback glyph, and only while
-  // that section is on the ledger. Hosts older than the slot simply keep the
-  // shell's glyph: a missing icon must never take the settings page down.
-  try {
-    ctx.slots.inject('settings.section.icon', () =>
-      ctx.slots.register({ name: 'settings.section.icon', id: 'persona-switcher' }, PersonaNavIcon)
-    )
-  } catch {
-    /* pre-icon host: the shell's own glyph stays */
-  }
+  // that section is on the ledger.
+  ctx.slots.inject('settings.section.icon', () =>
+    ctx.slots.register({ name: 'settings.section.icon', id: 'persona-switcher' }, PersonaNavIcon)
+  )
 }
 
 const zh = {

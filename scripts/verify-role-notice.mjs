@@ -110,8 +110,8 @@ const scopedPrompt = () => {
 const fakeAgent = (sessionId) => {
   const prompt = scopedPrompt()
   return {
-    session: { id: sessionId },
-    depth: 0,
+    session: { id: sessionId, header: { delegationDepth: 0 } },
+    options: {},
     prompt,
     ctx: { get: (name) => (name === 'systemPrompt' ? prompt : undefined) }
   }
