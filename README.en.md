@@ -81,7 +81,9 @@ type `/role none` directly).
 
 ## A tour of the settings page
 
-**Settings → Persona Switcher** has two tabs.
+**Settings → Persona Switcher** has two tabs. The same panel also appears inline on the plugin's
+settings page (**Plugins → Persona Switcher → Settings**, before the component list); the card at
+the top of either surface chooses where it appears.
 
 ### General
 
@@ -97,6 +99,13 @@ The upper half (see the screenshot at the top of this page) holds the default ro
   change shows the new role. Once it has been talked in, the conversation's role is its own and a
   later default only affects conversations created after that; a `/role none` conversation stays
   none forever.
+- **Entry placement**: choose between **Both**, **Settings only**, and **Plugins page only** for
+  where the entry is offered. Changes take effect immediately (`entryLocation` is a volatile
+  config field, shared across browsers), and at least one place always stays on. The placement card
+  sits by itself at the top of both surfaces: choosing "Settings only" on the Plugins page hides
+  only the panel body, while the card stays at the top so the choice can be changed back there.
+  With "Settings only", the Plugins page's component row may still open the same panel when DSH's
+  official claim rule applies; that is host behavior and does not affect the Settings entry.
 - **Model tool**: the switch for `role_probe`. With it on, the model can look up its own current
   state (see "Diagnostics: `role_probe`" below). If none of that interests you, on or off makes no
   difference to normal use.
@@ -440,6 +449,7 @@ minimumReleaseAgeExclude:
 | `rolesDir` | string | `$DSH_HOME/roles` | The role library directory |
 | `defaultRole` | string | empty | Default role id for new sessions (changeable at runtime on the settings page) |
 | `exposeTool` | boolean | `true` | Whether to register the `role_probe` tool (changeable at runtime on the settings page, no restart) |
+| `entryLocation` | `'both' \| 'settings' \| 'plugins'` | `'both'` | Where the entry appears: both places, Settings only, or Plugins page only (changeable at runtime, no restart) |
 | `announceRoleChange` | boolean | `true` | Whether a switch injects a role-change statement message into that session (on by default: replacing the prompt can change the next step's wording, but cannot stop the model imitating its own previous reply; turn it off only when you are sure the prompt replacement is enough) |
 | `routePrefix` | string | `/persona-switcher` | Route prefix used by the settings page for create/edit/delete |
 

@@ -55,6 +55,13 @@ const NS = 'persona-switcher'
 /** Settings entry this page edits; matches the Host-side row id. */
 const CONFIG_KEY = 'persona-switcher'
 
+/** Where the entry is offered: both places, only Settings, or only the Plugins page. */
+const ENTRY_LOCATION_VALUES = ['both', 'settings', 'plugins']
+const ENTRY_LOCATION_DEFAULT = 'both'
+/** Normalize a stored or requested location; unknown values read as the default. */
+const normalizeEntryLocation = (value) =>
+  ENTRY_LOCATION_VALUES.includes(value) ? value : ENTRY_LOCATION_DEFAULT
+
 /** Required services (cordis fiber inject). */
 export const inject = ['slots', 'locale', 'configForms']
 
@@ -168,6 +175,8 @@ class PersonaSwitcherCardController {
   busy = false
   /** Failure text for the role_probe toggle; kept apart from the role editor's error. */
   exposeToolError = null
+  /** Failure text for the entry-placement control; kept apart from every other error. */
+  entryLocationError = null
   /** Composer picker switch, mirrored from the client-side key. */
   composerShown = true
   /** Master mascot switch, mirrored from the client-side key. */
@@ -217,6 +226,8 @@ class PersonaSwitcherCardController {
       // result: this runs inside the store's publish (a render path), so a form
       // model without a snapshot would throw while the settings screen paints.
       exposeTool: this.scope.getSnapshot?.()?.value?.exposeTool ?? true,
+      entryLocation: normalizeEntryLocation(this.scope.getSnapshot?.()?.value?.entryLocation),
+      entryLocationError: this.entryLocationError,
       status: this.status,
       error: this.error,
       roles: this.roles,
@@ -393,6 +404,30 @@ class PersonaSwitcherCardController {
       if (accepted === false) this.exposeToolError = this.t('saveFailed')
     } catch (error) {
       this.exposeToolError = String(error?.message ?? error)
+    } finally {
+      this.busy = false
+      this.form.publish()
+    }
+  }
+
+  /**
+   * Move the entry between the Settings page and the Plugins page.
+   *
+   * The Host Config field is volatile, so the write lands and every mounted
+   * surface (Settings, the Plugins page, and the registration sync) follows
+   * the accepted value without reloading the Host row.
+   */
+  async setEntryLocation(value) {
+    if (!ENTRY_LOCATION_VALUES.includes(value)) return
+    if (value === normalizeEntryLocation(this.scope.getSnapshot?.()?.value?.entryLocation)) return
+    this.busy = true
+    this.entryLocationError = null
+    this.form.publish()
+    try {
+      const accepted = await this.scope.set('entryLocation', value)
+      if (accepted === false) this.entryLocationError = this.t('saveFailed')
+    } catch (error) {
+      this.entryLocationError = String(error?.message ?? error)
     } finally {
       this.busy = false
       this.form.publish()
@@ -960,6 +995,10 @@ const STYLE_TEXT = `
   outline: 2px solid var(--ps-accent);
   outline-offset: -2px;
 }
+.dsh-panel.ps-page .ps-seg__btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
 .dsh-panel.ps-page .ps-note {
   margin: 6px 0 0;
   font-size: 11.5px;
@@ -1483,14 +1522,65 @@ const PersonaNavIcon = ({ size = 16 }) => (
 )
 
 /**
- * The settings page section: a header, a two-tab switch, and either the
- * general preferences or the role library with its editor.
+ * The entry-placement card, rendered at the very top of both surfaces. On the
+ * Plugins page it stays mounted even when the panel body is hidden
+ * (`entryLocation === 'settings'`), so the choice can always be changed back
+ * from the surface the person is looking at.
+ */
+const EntryPlacementCard = ({ controller, t, state }) => (
+  <section className="ps-card">
+    <div className="ps-card__head">
+      <div>
+        <h3>{t('entryLocationTitle')}</h3>
+        <p>{t('entryLocationHint')}</p>
+      </div>
+    </div>
+    <div className="ps-card__body">
+      <div className="ps-seg" role="group" aria-label={t('entryLocationTitle')}>
+        <span
+          className="ps-seg__pill"
+          style={{ transform: `translateX(${ENTRY_LOCATION_VALUES.indexOf(state.entryLocation) * 100}%)` }}
+          aria-hidden="true"
+        />
+        {ENTRY_LOCATION_VALUES.map((value) => (
+          <button
+            key={value}
+            type="button"
+            className="ps-seg__btn"
+            aria-pressed={state.entryLocation === value}
+            disabled={!state.writable || state.busy}
+            onClick={() => controller.setEntryLocation(value)}
+          >
+            {t(`entryLocation${value[0].toUpperCase()}${value.slice(1)}`)}
+          </button>
+        ))}
+      </div>
+      {!state.writable && <p className="ps-defaults__note">{t('overridden')}</p>}
+      {state.entryLocationError !== null && (
+        <p className="ps-error" role="alert">
+          <span aria-hidden="true">⚠</span>
+          <span>{state.entryLocationError}</span>
+        </p>
+      )}
+    </div>
+  </section>
+)
+
+/**
+ * The persona switcher panel, shared by both settings surfaces: the Settings
+ * page (`surface === 'settings'`) and the Plugins page (`surface === 'plugin'`).
+ * It renders a header, a two-tab switch, and either the general preferences or
+ * the role library with its editor. On the Plugins page the host page already
+ * draws the title and description, so the panel drops only its own header
+ * there; the Star footer stays under the General tab on both surfaces.
  * @param props - the slot-delivered injected dependencies.
  * @returns the section element.
  */
-const PersonaSwitcherSection = (props) => {
-  const { controller, t, useSnapshot } = props
+const PersonaSwitcherPanel = (props) => {
+  const { controller, t, useSnapshot, surface = 'settings' } = props
   if (controller === undefined || useSnapshot === undefined || t === undefined) return null
+  const isSettingsSurface = surface === 'settings'
+  const styleId = isSettingsSurface ? STYLE_ID : `${STYLE_ID}-plugin`
   const state = useSnapshot((value) => value)
   const {
     roles,
@@ -1499,6 +1589,7 @@ const PersonaSwitcherSection = (props) => {
     error,
     exposeToolError,
     exposeTool,
+    entryLocation,
     tab,
     confirming,
   confirmingArt,
@@ -1509,6 +1600,9 @@ const PersonaSwitcherSection = (props) => {
     mascotSize,
     mascotMotion
   } = state
+  // The plugin-page panel body hides itself for settings-only, while the
+  // placement card above stays visible so the choice can be undone there.
+  const showPanel = isSettingsSurface || entryLocation !== 'settings'
 
   // These controls are client-side values another window (or another tab of
   // this page) can change behind this page's back, so they are re-read on the
@@ -1895,41 +1989,47 @@ const PersonaSwitcherSection = (props) => {
 
   return (
     <div className="dsh-panel ps-page">
-      <style id={STYLE_ID}>{STYLE_TEXT}</style>
-      <header className="ps-head">
-        <div>
-          <div className="ps-head__titlerow">
-            <h2 className="ps-head__title">{t('nav')}</h2>
-            {pluginVersion !== '' && (
-              <span className="ps-head__version" title={`${t('versionLabel')} ${pluginVersion}`}>
-                v{pluginVersion}
-              </span>
-            )}
-            <div className="ps-head__links">
-              <Button
-                variant="outline"
-                size="sm"
-                aria-label={t('repo')}
-                icon={<RepoIcon />}
-                onClick={() => window.open(REPO_URL, '_blank', 'noreferrer')}
-              >
-                {t('repo')}
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                aria-label={t('issues')}
-                icon={<FeedbackIcon />}
-                onClick={() => window.open(ISSUES_URL, '_blank', 'noreferrer')}
-              >
-                {t('issues')}
-              </Button>
+      <style id={styleId}>{STYLE_TEXT}</style>
+      {isSettingsSurface && (
+        <header className="ps-head">
+          <div>
+            <div className="ps-head__titlerow">
+              <h2 className="ps-head__title">{t('nav')}</h2>
+              {pluginVersion !== '' && (
+                <span className="ps-head__version" title={`${t('versionLabel')} ${pluginVersion}`}>
+                  v{pluginVersion}
+                </span>
+              )}
+              <div className="ps-head__links">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label={t('repo')}
+                  icon={<RepoIcon />}
+                  onClick={() => window.open(REPO_URL, '_blank', 'noreferrer')}
+                >
+                  {t('repo')}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label={t('issues')}
+                  icon={<FeedbackIcon />}
+                  onClick={() => window.open(ISSUES_URL, '_blank', 'noreferrer')}
+                >
+                  {t('issues')}
+                </Button>
+              </div>
             </div>
+            <p className="ps-head__sub">{t('subtitle')}</p>
           </div>
-          <p className="ps-head__sub">{t('subtitle')}</p>
-        </div>
-      </header>
+        </header>
+      )}
 
+      <EntryPlacementCard controller={controller} t={t} state={state} />
+
+      {showPanel && (
+        <>
       <div className="ps-tabs" role="tablist" aria-label={t('nav')}>
         <span
           className={tab === 'library' ? 'ps-tabs__pill is-second' : 'ps-tabs__pill'}
@@ -2223,6 +2323,8 @@ const PersonaSwitcherSection = (props) => {
           </Button>
         </div>
       )}
+        </>
+      )}
     </div>
   )
 }
@@ -2243,30 +2345,103 @@ export function apply(ctx) {
   ctx.effect(() => installMascot(ctx, t), 'persona-switcher: mascot')
   const card = new PersonaSwitcherCardController(ctx.configForms.get(CONFIG_KEY), t)
   installComposerPicker(ctx, { api, t, card })
-  ctx.effect(
-    () => () => {
+
+  // Entry placement. The Settings nav entry (and its icon) is mounted from the
+  // live `entryLocation` value for `both` / `settings`. The Plugins page entry
+  // (`plugins.bundle.config`) stays mounted for the life of the bundle: it
+  // always draws the placement card at the top of the bundle's Settings tab,
+  // and hides only its panel body when `entryLocation` is `settings`, so the
+  // choice can always be changed back from the Plugins page. Both declarations
+  // are followed through ctx.slots.inject, so a missing or collapsing
+  // declaration removes what we mounted and restores it when it returns.
+  let settingsSlot = false
+  let iconSlot = false
+  let pluginSlot = false
+  let disposeSection = null
+  let disposeIcon = null
+  let disposePlugin = null
+  const currentLocation = () =>
+    normalizeEntryLocation(card.scope.getSnapshot?.()?.value?.entryLocation)
+  const unmount = (disposer) => {
+    if (disposer !== null) disposer()
+    return null
+  }
+  const syncSettings = () => {
+    if ((currentLocation() === 'both' || currentLocation() === 'settings') && settingsSlot) {
+      disposeSection ??= ctx.slots.register(
+        {
+          name: 'settings.section',
+          id: 'persona-switcher',
+          order: 15,
+          label: () => t('nav'),
+          inject: () => ({ ...card.inject(), surface: 'settings' })
+        },
+        PersonaSwitcherPanel
+      )
+    } else {
+      disposeSection = unmount(disposeSection)
+    }
+    // The nav mark rides the documented slot, keyed by the SAME id as the
+    // section above so the shell renders it in place of its fallback glyph, and
+    // only while that section is on the ledger.
+    if ((currentLocation() === 'both' || currentLocation() === 'settings') && iconSlot) {
+      disposeIcon ??= ctx.slots.register({ name: 'settings.section.icon', id: 'persona-switcher' }, PersonaNavIcon)
+    } else {
+      disposeIcon = unmount(disposeIcon)
+    }
+  }
+  const syncPlugin = () => {
+    if (pluginSlot) {
+      disposePlugin ??= ctx.slots.register(
+        {
+          name: 'plugins.bundle.config',
+          key: 'dsh-persona-switcher',
+          inject: () => ({ ...card.inject(), surface: 'plugin' })
+        },
+        PersonaSwitcherPanel
+      )
+    } else {
+      disposePlugin = unmount(disposePlugin)
+    }
+  }
+  const syncEntries = () => {
+    syncSettings()
+    syncPlugin()
+  }
+  ctx.slots.inject('settings.section', () => {
+    settingsSlot = true
+    syncSettings()
+    return () => {
+      settingsSlot = false
+      disposeSection = unmount(disposeSection)
+    }
+  })
+  ctx.slots.inject('settings.section.icon', () => {
+    iconSlot = true
+    syncSettings()
+    return () => {
+      iconSlot = false
+      disposeIcon = unmount(disposeIcon)
+    }
+  })
+  ctx.slots.inject('plugins.bundle.config', () => {
+    pluginSlot = true
+    syncPlugin()
+    return () => {
+      pluginSlot = false
+      disposePlugin = unmount(disposePlugin)
+    }
+  })
+  ctx.effect(() => {
+    const off = card.scope.subscribe(syncEntries)
+    return () => {
+      off()
+      disposeSection = unmount(disposeSection)
+      disposeIcon = unmount(disposeIcon)
+      disposePlugin = unmount(disposePlugin)
       card.dispose()
-    },
-    'persona-switcher: form subscription'
-  )
-  ctx.slots.inject('settings.section', () =>
-    ctx.slots.register(
-      {
-        name: 'settings.section',
-        id: 'persona-switcher',
-        order: 15,
-        label: () => t('nav'),
-        inject: () => card.inject()
-      },
-      PersonaSwitcherSection
-    )
-  )
-  // The nav mark rides the documented slot, keyed by the SAME id as the section
-  // above so the shell renders it in place of its fallback glyph, and only while
-  // that section is on the ledger.
-  ctx.slots.inject('settings.section.icon', () =>
-    ctx.slots.register({ name: 'settings.section.icon', id: 'persona-switcher' }, PersonaNavIcon)
-  )
+    }
+  }, 'persona-switcher: form subscription')
 }
 
 const zh = {
@@ -2293,6 +2468,11 @@ const zh = {
   exposeTool: '暴露 role_probe 工具',
   exposeToolHint:
     '开启后，模型可通过 role_probe 工具查看当前绑定角色、可用角色列表与已注册指令。你可以让模型自查当前会话状态。',
+  entryLocationTitle: '入口展示位置',
+  entryLocationHint: '选择人设切换入口的展示位置（至少保留一处，防止无法打开面板）。',
+  entryLocationBoth: '两边显示',
+  entryLocationSettings: '仅设置页',
+  entryLocationPlugins: '仅插件页',
   library: '角色库',
   libraryHint: '角色保存在服务端 roles-dir 指向的目录；此处编辑立即生效。',
   loading: '正在读取角色库…',
@@ -2382,6 +2562,12 @@ const en = {
   exposeTool: 'Expose the role_probe tool',
   exposeToolHint:
     'When on, the model can read the bound role, the available roles and the registered commands through the role_probe tool. You can ask the model to report this session’s state.',
+  entryLocationTitle: 'Entry placement',
+  entryLocationHint:
+    'Where the Persona Switcher entry appears. At least one place always stays on, so this page cannot lock itself out.',
+  entryLocationBoth: 'Both',
+  entryLocationSettings: 'Settings only',
+  entryLocationPlugins: 'Plugins page only',
   library: 'Role library',
   libraryHint: 'Roles live under the server roles-dir; edits apply immediately.',
   loading: 'Loading the role library…',

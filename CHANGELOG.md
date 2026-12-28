@@ -4,6 +4,30 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **插件页设置里的同一份人设面板。** 通过官方 `plugins.bundle.config` 槽位（以包名
+  `dsh-persona-switcher` 为 key）注册，插件详情页「设置」标签在组件列表之前直接渲染与设置页
+  相同的「常规 / 角色库」面板；面板在插件页隐藏重复的标题头，保留「常规」标签下的 Star 页脚。
+- **入口展示位置。** 新增 Host Config 的 volatile 字段 `entryLocation`
+  （`both` | `settings` | `plugins`，默认 `both`）：两边显示 / 仅设置页 / 仅插件页，改完立即生效
+  并写入插件配置（跨浏览器共享）。控件独立成卡片，固定放在设置页与插件页的最上方；插件页的
+  `plugins.bundle.config` 注册始终保留，选「仅设置页」只隐藏面板正文，卡片仍在顶部可随时改回。
+  关掉设置页入口时撤掉 `settings.section`（含导航图标）注册，不会出现两边都关掉；
+  写失败会保留已接受的值并提示错误。
+
+### Compatibility
+
+- 依赖 DSH `>=0.4.0-rc.1` 的 `plugins.bundle.config` 槽位。旧 profile 未写 `entryLocation`
+  时默认两边显示。选「仅设置页」时，DSH 对组件行的官方认领规则仍可能让该行打开同一面板。
+
+### Tests
+
+- 新增 `scripts/verify-entry-location.mjs`（Host 枚举 / 默认值 / volatile、客户端三种取值切换、
+  拒绝写入、非法值回退、两挂载面渲染与卸载清理），并纳入 `npm test` 与 `prepublishOnly`。
+
 ## [0.6.0] - 2026-12-27
 
 ### Compatibility
