@@ -194,6 +194,18 @@ class FakeElement {
     delete this.attributes[name]
     if (name === 'id') delete this.id
   }
+  /**
+   * The painted box: CSS transform scales layout size, so a test node that
+   * models `--ps-scale` returns offsetWidth/offsetHeight multiplied by it.
+   */
+  getBoundingClientRect() {
+    const scale = Number(this.style['--ps-scale'] ?? 1) || 1
+    const left = Number.parseFloat(this.style.left) || 0
+    const top = Number.parseFloat(this.style.top) || 0
+    const width = this.offsetWidth * scale
+    const height = this.offsetHeight * scale
+    return { x: left, y: top, left, top, width, height, right: left + width, bottom: top + height }
+  }
   contains(node) {
     if (node === this) return true
     return this.childNodes.some((child) => child.contains?.(node) === true)
@@ -590,6 +602,8 @@ let rolesAnswer = { ok: true, roles: [] }
 let revisionAnswer = null
 /** When true, the `/roles` read answers 500 — a transient host failure. */
 let rolesShouldFail = false
+/** When true, the `/session` read answers 500 — a transient host failure. */
+let sessionShouldFail = false
 /** When true, every request rejects outright — a host that is not listening. */
 let hostDown = false
 const revisionReads = { count: 0 }
@@ -610,6 +624,9 @@ globalThis.fetch = async (url, options = {}) => {
   }
   if (target.includes('/roles') && rolesShouldFail) {
     // A transient host failure, for the "does the loop keep trying" check.
+    return { ok: false, status: 500, json: async () => ({ ok: false, error: 'boom' }) }
+  }
+  if (target.includes('/session') && sessionShouldFail) {
     return { ok: false, status: 500, json: async () => ({ ok: false, error: 'boom' }) }
   }
   const payload = target.includes('/session') ? sessionAnswer : rolesAnswer
@@ -698,6 +715,7 @@ const {
   writeMotion,
   mascotInternals: {
     artOf,
+    boxOf,
     clearPos,
     defaultPos,
     fitToViewport,
@@ -1317,6 +1335,39 @@ check('a leading-zero box still parses', artOf(roles, 'odd-box')?.width === 64)
 }
 
 /* ── 7. Geometry ──────────────────────────────────────────────────────── */
+// The wrapper is scaled with CSS `transform: scale(--ps-scale)`. offsetWidth /
+// offsetHeight ignore transforms; the painted rect is what the eye sees.
+const scaledProbe = {
+  offsetWidth: 400,
+  offsetHeight: 520,
+  getBoundingClientRect: () => ({ width: 1000, height: 1300 })
+}
+check(
+  'boxOf reads the painted (transformed) box, not the unscaled layout size',
+  boxOf(scaledProbe).w === 1000 && boxOf(scaledProbe).h === 1300,
+  JSON.stringify(boxOf(scaledProbe))
+)
+const halfProbe = {
+  offsetWidth: 400,
+  offsetHeight: 520,
+  getBoundingClientRect: () => ({ width: 200, height: 260 })
+}
+const bigPos = fitToViewport({ x: 5000, y: 5000 }, boxOf(scaledProbe))
+check(
+  'a 2.5x box is clamped with its visual size',
+  bigPos.x === 1280 - 1000 - 8 && bigPos.y === 8,
+  JSON.stringify(bigPos)
+)
+const halfPos = fitToViewport({ x: 5000, y: 5000 }, boxOf(halfProbe))
+check(
+  'a 0.5x box can rest closer to the edge than its layout size would allow',
+  halfPos.x === 1280 - 200 - 8 && halfPos.y === 800 - 260 - 8,
+  JSON.stringify(halfPos)
+)
+check(
+  'an unlaid-out node falls back to the estimated box',
+  boxOf({ offsetWidth: 0, offsetHeight: 0, getBoundingClientRect: () => ({ width: 0, height: 0 }) }) === null
+)
 check('clamp keeps the box EDGE px inside the left/top edge', clamp(-500, 8, 100) === 8)
 const clamped = fitToViewport({ x: 5000, y: 5000 }, { w: 512, h: 768 })
 check(
@@ -1382,6 +1433,8 @@ check(
   const base = scaledLayer.ref.current
   base.offsetWidth = 400
   base.offsetHeight = 600
+  // Model the painted wrapper: the transform scales the layout box.
+  base.style['--ps-scale'] = '0.75'
   storage.set(POS_KEY, JSON.stringify({ x: 123, y: 55 }))
   clearPos()
   windowStub.dispatchEvent(new FakeEvent(POS_EVENT))
@@ -1391,9 +1444,9 @@ check(
     !storage.has(POS_KEY) && base.style.left !== '123px',
     `${base.style.left} / ${storage.get(POS_KEY)}`
   )
-  const fresh = defaultPos({ w: 400, h: 600 })
+  const fresh = defaultPos({ w: 300, h: 450 })
   check(
-    'and lands on the default corner for the current box',
+    'and lands on the default corner for the scaled visual box',
     base.style.left === `${fresh.x}px` && base.style.top === `${fresh.y}px`,
     `${base.style.left} / ${base.style.top} vs ${JSON.stringify(fresh)}`
   )
@@ -1519,10 +1572,13 @@ const realSleep = sleep
   const readsBeforeFailure = countOf('/roles')
   await realSleep(700)
   const readsAfterFailure = countOf('/roles')
+  view.render()
+  const artworkKeptDuringFailure = paintsSrc(view.element, '/w.png')
   rolesShouldFail = false
   await realPoll('the artwork read keeps retrying after a failure', () => countOf('/roles') > readsAfterFailure, 12000)
   check('a failing artwork read still schedules the next attempt', countOf('/roles') > readsAfterFailure, `${readsBeforeFailure} -> ${readsAfterFailure} -> ${countOf('/roles')}`)
   check('the retry is on the slow cycle, not a hot loop', readsAfterFailure - readsBeforeFailure <= 1, `${readsAfterFailure - readsBeforeFailure} extra read(s) in 700ms`)
+  check('an HTTP 500 /roles read keeps the artwork already on screen', artworkKeptDuringFailure)
 
   // A hidden tab backs off — the mascot is not being looked at — and coming back
   // asks at once, so returning to the window is still instant.
@@ -1570,6 +1626,17 @@ const realSleep = sleep
     return imageOf(noneView.element)?.props?.src?.includes('/a.png') === true
   }, 4000)
   check('liveRoleId is enough even when roleId is null', imageOf(noneView.element)?.props?.src?.includes('/a.png') === true)
+  // An HTTP 500 is a failed read, not "no role": the artwork must stay. This
+  // used to be folded into a successful null answer and blanked the mascot.
+  sessionShouldFail = true
+  bumpRevision()
+  await realSleep(400)
+  noneView.render()
+  check(
+    'an HTTP 500 /session read keeps the artwork instead of clearing it',
+    imageOf(noneView.element)?.props?.src?.includes('/a.png') === true
+  )
+  sessionShouldFail = false
   sessionAnswer = { ok: true, roleId: 'amiya', liveRoleId: null }
   bumpRevision()
   await realPoll('a live none wins over a stale remembered role', () => {

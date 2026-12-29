@@ -142,6 +142,34 @@ await check('clearing a session drops it from the file', async () => {
   assert.deepEqual((await read()).sessions, {})
 })
 
+await check('remove refreshes first and keeps another store instance’s entries', async () => {
+  assert.equal(await state.set('session-old', 'whale-girl'), true)
+  const first = createSessionState({ file })
+  const second = createSessionState({ file })
+  await first.load()
+  await second.load()
+  // The second store writes a new session after the first one loaded; the
+  // first store's memory knows nothing about it. remove() must re-read the
+  // file before saving, or it writes its stale table back and drops session-new.
+  assert.equal(await second.set('session-new', 'plain'), true)
+  assert.equal(await first.remove('session-old'), true)
+  const after = (await read()).sessions
+  assert.equal(after['session-old'], undefined, 'the requested entry is gone')
+  assert.equal(after['session-new']?.role, 'plain', 'the other store instance’s write survives')
+
+  // A hand edit removes the target while this store still remembers it:
+  // refresh sees it is gone, remove returns false and does not rewrite.
+  assert.equal(await first.set('session-stale', 'plain'), true)
+  const edited = await read()
+  delete edited.sessions['session-stale']
+  const editedText = `${JSON.stringify(edited, null, 2)}\n`
+  await write(editedText)
+  assert.equal(first.get('session-stale'), 'plain', 'memory is deliberately stale here')
+  assert.equal(await first.remove('session-stale'), false)
+  assert.equal(await readFile(file, 'utf8'), editedText, 'a no-op remove must not touch the file')
+  await state.remove('session-new')
+})
+
 await check('an explicit opt-out is stored, not erased', async () => {
   assert.equal(await state.set('session-opt', NO_ROLE), true)
   const raw = await read()

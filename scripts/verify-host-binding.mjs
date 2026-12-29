@@ -260,6 +260,25 @@ check('ensureNone installs one neutral section and never displaces a role', () =
   assert.equal(prompt.sections.get(PERSONA_SECTION), ROLE_A.persona)
 })
 
+check('ensureNone reinstalls into a recreated agent scope for the same session', () => {
+  const firstPrompt = scopedPrompt()
+  const secondPrompt = scopedPrompt()
+  const first = agentWithEffects(firstPrompt, 'session-rebuilt')
+  const second = agentWithEffects(secondPrompt, 'session-rebuilt')
+  const bindings = createPersonaBindings()
+  assert.equal(bindings.ensureNone(first), true, 'the first agent receives the no-role section')
+  assert.ok(firstPrompt.sections.get(PERSONA_SECTION).includes(NONE_MARKER))
+  first.disposeEffects()
+  assert.equal(firstPrompt.sections.has(PERSONA_SECTION), false, 'the old scope released its section')
+  assert.equal(bindings.ensureNone(second), true, 'the rebuilt agent must receive the section again')
+  assert.ok(
+    secondPrompt.sections.get(PERSONA_SECTION)?.includes(NONE_MARKER),
+    'the new scope carries NONE_PERSONA'
+  )
+  assert.equal(bindings.ensureNone(second), false, 'a second call on the live scope is a no-op')
+  assert.equal(secondPrompt.registered.length, 1, 'the rebuilt scope gets exactly one registration')
+})
+
 check('installing a role replaces the no-role section instead of stacking', () => {
   const prompt = scopedPrompt()
   const agent = agentWith(prompt)

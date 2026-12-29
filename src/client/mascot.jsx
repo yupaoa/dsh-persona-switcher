@@ -249,16 +249,24 @@ const defaultPos = (box) => {
 
 /** Current size of the rendered artwork box, or the fallback when not painted yet. */
 const boxOf = (node) => {
-  if (node !== null && node.offsetWidth > 0 && node.offsetHeight > 0) {
-    return { w: node.offsetWidth, h: node.offsetHeight }
+  if (node === null) return null
+  // The wrapper carries `transform: scale(--ps-scale)`, and offsetWidth /
+  // offsetHeight are layout sizes that ignore transforms. The viewport rect is
+  // the painted box, so clamping uses the same size the eye sees. A DOM stub
+  // without getBoundingClientRect falls back to the layout size.
+  if (typeof node.getBoundingClientRect === 'function') {
+    const rect = node.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) return { w: rect.width, h: rect.height }
+    return null
   }
+  if (node.offsetWidth > 0 && node.offsetHeight > 0) return { w: node.offsetWidth, h: node.offsetHeight }
   return null
 }
 
 /**
- * Box size for the position maths: the painted box when there is one — it
- * already includes the size multiplier, because the multiplier is CSS on the
- * wrapper — and the declared width times the multiplier otherwise.
+ * Box size for the position maths: the painted box when there is one — the
+ * viewport rect includes the wrapper's CSS scale — and the declared width
+ * times the multiplier otherwise.
  */
 const boxSize = (nodeRef, width, size = 1) => boxOf(nodeRef.current) ?? estimatedBox(width, size)
 
@@ -303,9 +311,10 @@ const positionFromStorage = (box) => {
 const api = async (path, signal) => {
   try {
     const response = await fetch(`${API_BASE}${path}`, { signal })
-    // A non-2xx is reported as a successful transport read with no value. Each
-    // caller validates the payload and applies its own backoff on absence.
-    if (!response.ok) return { ok: true, value: null }
+    // A non-2xx is a failed read: callers keep their last confirmed state and
+    // back off. Folding it into "success with no value" made an error look
+    // like "no role" and cleared the artwork / disabled the backoff.
+    if (!response.ok) return { ok: false, value: null }
     return { ok: true, value: await response.json() }
   } catch {
     return { ok: false, value: null }
@@ -722,7 +731,10 @@ const PersonaMascot = (props) => {
       const read = await api(`/session?session=${encodeURIComponent(String(seat))}`, controller.signal)
       if (cancelled || controller.signal.aborted) return
       failing = !read.ok
-      const payload = read.ok ? read.value : null
+      // A failed read is not an empty answer: keep the last confirmed role
+      // (and its artwork) until the Host answers again.
+      if (!read.ok) return
+      const payload = read.value
       // `liveRoleId` is the role in force; `roleId` is the remembered choice.
       // They can disagree (a session inheriting the configured default has no
       // memory, and a failed memory write can leave a stale id behind), so the

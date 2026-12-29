@@ -52,6 +52,7 @@ export class SettingsFormModel {
     this.baseline = undefined
     this.saving = false
     this.failed = false
+    this.error = null
     this.unsubscribe = scope.subscribe(() => {
       this.publish()
     })
@@ -66,13 +67,8 @@ export class SettingsFormModel {
   }
 
   shell() {
-    const snapshot = this.scope.getSnapshot()
-    const plan = this.plan()
     return {
-      available: snapshot.status === 'ready',
-      writable: snapshot.writable,
-      dirty: plan.length > 0,
-      invalid: plan.some((item) => item.op === undefined),
+      writable: this.scope.getSnapshot().writable,
       saving: this.saving,
       failed: this.failed
     }
@@ -97,46 +93,57 @@ export class SettingsFormModel {
       edit: (field, text) => {
         this.stage(field, { text, clear: false })
       },
-      save: () => {
-        void this.save()
-      },
+      save: () => this.save(),
       discard: () => {
         if (this.staged.size === 0 && !this.failed) return
         this.staged.clear()
         this.baseline = undefined
         this.failed = false
+        this.error = null
         this.publish()
       }
     }
   }
 
+  /**
+   * Write the staged plan and report what happened.
+   *
+   * Returns a promise of `{ ok, error }` so callers can tell a landed save from
+   * a refused or failed one: resolve-on-refusal used to look like success and
+   * closed the default-role list even when nothing reached the Host.
+   */
   async save() {
     const plan = this.plan()
-    if (
-      !plan.length ||
-      this.saving ||
-      !this.scope.getSnapshot().writable ||
-      plan.some((item) => item.op === undefined)
-    ) {
-      return
+    if (this.saving) return { ok: false, error: null }
+    if (!plan.length) return { ok: true, error: null }
+    if (!this.scope.getSnapshot().writable) {
+      this.failed = true
+      this.publish()
+      return { ok: false, error: null }
+    }
+    if (plan.some((item) => item.op === undefined)) {
+      this.failed = true
+      this.publish()
+      return { ok: false, error: null }
     }
     this.saving = true
     this.failed = false
+    this.error = null
     this.publish()
     try {
       const ops = plan.map((item) => item.op)
-      let landed = await this.scope.mutate(ops, this.baseline?.revision)
+      const landed = await this.scope.mutate(ops, this.baseline?.revision)
       if (!landed) {
         this.failed = true
-        return
+        return { ok: false, error: null }
       }
-      if (landed) {
-        this.staged.clear()
-        this.baseline = undefined
-      }
-      this.failed = !landed
-    } catch {
+      this.staged.clear()
+      this.baseline = undefined
+      return { ok: true, error: null }
+    } catch (reason) {
       this.failed = true
+      this.error = String(reason?.message ?? reason)
+      return { ok: false, error: this.error }
     } finally {
       this.saving = false
       this.publish()
@@ -169,6 +176,7 @@ export class SettingsFormModel {
     this.baseline ??= this.scope.getSnapshot()
     this.staged.set(field, edit)
     this.failed = false
+    this.error = null
     this.publish()
   }
 

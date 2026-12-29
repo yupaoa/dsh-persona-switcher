@@ -20,8 +20,11 @@ Re-checked on 2026-12-27 against DSH **0.4.0-rc.1**: the same slot names,
 `session.command(line)`, `commandUi.decorate()`, `configForms` and
 `sidebarRight.mounted` remain available. The client half no longer loads
 `@deepseek-ai/dsh-client-ui-primitives` at runtime: controls and the form model
-are plugin-owned. The composer menu no longer portals to `document.body`, and
-the mascot registers in `shell.overlay` instead of mounting its own root.
+are plugin-owned. In 0.7.0 the composer popup portals to `document.body` again:
+the active conversation's `.composerSeat` uses `will-change: transform` and
+becomes the containing block for fixed descendants, so a fixed popup rendered
+inside the composer slot would be displaced. The mascot registers in
+`shell.overlay` instead of mounting its own root.
 
 Version 0.6.0 narrows the supported host range to
 `>=0.4.0-rc.1 <0.5.0-0`; the older validation dates above are kept as

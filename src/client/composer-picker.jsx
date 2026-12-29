@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { loadOptions, loadRoleLabel, selectRole } from './role-picker.js'
 import { COMPOSER_EVENT, COMPOSER_KEY, readComposerShown } from './composer-preference.js'
 
@@ -16,12 +17,23 @@ export const nextRoleId = (roles) => {
  * store factory or replace a slot: other plugins own their own entries.
  * Probe at click time so unload/reload cannot leave a stale navigation target.
  */
-export const openRoleLibrary = async (slots, card, t) => {
-  const entries = typeof slots?.entriesOfSlot === 'function' ? slots.entriesOfSlot('sidebar.settings') : []
-  const store = entries[0]?.store
-  const actions = typeof store === 'object' && store !== null ? store.create?.()?.actions : undefined
-  if (typeof actions?.openSection !== 'function') throw new Error(t('composerSettingsUnavailable'))
-  actions.openSection('persona-switcher')
+export const openRoleLibrary = async (slots, card, t, pluginNavigation) => {
+  const location = card?.scope?.getSnapshot?.()?.value?.entryLocation
+  if (location === 'plugins') {
+    // Settings-only is not mounted in plugins mode, so the Settings section
+    // does not exist; open the bundle's own page instead of falling back to
+    // the Settings home row.
+    if (typeof pluginNavigation?.openBundle !== 'function') {
+      throw new Error(t('composerPluginUnavailable'))
+    }
+    pluginNavigation.openBundle('dsh-persona-switcher')
+  } else {
+    const entries = typeof slots?.entriesOfSlot === 'function' ? slots.entriesOfSlot('sidebar.settings') : []
+    const store = entries[0]?.store
+    const actions = typeof store === 'object' && store !== null ? store.create?.()?.actions : undefined
+    if (typeof actions?.openSection !== 'function') throw new Error(t('composerSettingsUnavailable'))
+    actions.openSection('persona-switcher')
+  }
   card.setTab('library')
   // Preserve an unfinished edit if the user returns from the composer.
   if (card.editing !== null) return
@@ -240,7 +252,7 @@ export function ComposerPicker({ sessionId, api, t, sessions, openLibrary }) {
       title={roleLabel ?? t('composerPersona')} aria-expanded={open}
       onPointerEnter={prefetch} onFocus={prefetch}
       onClick={() => setOpen(!open)}>{roleLabel ?? t('composerPersona')}</button>
-    {open && <div className="ps-composer-popup" ref={popup} style={position}
+    {open && createPortal(<div className="ps-composer-popup" ref={popup} style={position}
       role="dialog" aria-label={t('composerPersona')} onKeyDown={moveFocus}>
       <input ref={searchInput} value={search} onChange={(event) => setSearch(event.target.value)}
         placeholder={t('rolePickSearch')} aria-label={t('rolePickSearch')} />
@@ -262,7 +274,7 @@ export function ComposerPicker({ sessionId, api, t, sessions, openLibrary }) {
       </>}
       <button type="button" className="ps-composer-add" disabled={busy}
         onClick={() => run(openLibrary, false)}>＋ {t('composerAdd')}</button>
-    </div>}
+    </div>, document.body)}
   </>
 }
 
@@ -280,7 +292,14 @@ export const installComposerPicker = (ctx, { api, t, card }) => {
         label: () => t('composerPersona'),
         inject: (sessionId) => ({ sessionId })
       }, ({ sessionId }) => <ComposerPicker key={sessionId} sessionId={sessionId} api={api} t={t}
-        sessions={sessions} openLibrary={() => openRoleLibrary(slots, card, t)} />))
+        sessions={sessions} openLibrary={() => openRoleLibrary(
+          slots,
+          card,
+          t,
+          // Probed at click time: pluginNavigation can appear or disappear
+          // with the Plugins page, and a stale capture would point at nothing.
+          typeof ctx.get === 'function' ? ctx.get('pluginNavigation') : undefined
+        )} />))
     }
     const sync = () => {
       if (readComposerShown()) {

@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
 ### Added
 
 - **插件页设置里的同一份人设面板。** 通过官方 `plugins.bundle.config` 槽位（以包名
@@ -23,10 +25,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 依赖 DSH `>=0.4.0-rc.1` 的 `plugins.bundle.config` 槽位。旧 profile 未写 `entryLocation`
   时默认两边显示。选「仅设置页」时，DSH 对组件行的官方认领规则仍可能让该行打开同一面板。
 
+### Fixed
+
+- **默认角色保存等待真实写入并反馈失败。** `SettingsFormModel.save()` 改为返回 `{ ok, error }`，
+  宿主拒绝或抛错时保留列表并显示原因，「保存中」期间禁用保存按钮。
+- **输入框角色弹层恢复 portal 到 `document.body`。** 有内容的会话里 `.composerSeat` 的
+  `will-change: transform` 会成为 fixed 包含块，portal 后弹层重新锚定到触发按钮。
+- **「仅插件页」模式下的「添加人设」改为打开插件详情页。** 通过
+  `pluginNavigation.openBundle('dsh-persona-switcher')` 进入角色库，并同步更新中英文提示。
+- **设置页与插件页共存时 DOM id 按实例隔离。** tab、tabpanel 与滑块 id 改用 `useId()` 前缀，
+  方向键焦点改为本实例 ref 聚焦。
+- **吉祥物位置钳制按缩放后的视觉尺寸计算。** `getBoundingClientRect()` 替代忽略 transform 的
+  `offsetWidth/offsetHeight`，0.5× 与 2.5× 下边界正确。
+- **吉祥物区分 HTTP 失败与「当前无角色」。** 非 2xx 不再折叠成成功空答案，读取失败时保留现有
+  立绘/角色表并进入退避。
+- **`/role none` 的提示段在 agent 重建后重新安装。** `noneBindings` 记录所属 prompt 作用域，
+  陈旧条目释放后在新作用域重装。
+- **图片映射的上传、清除、孤儿回收与重载纳入同一串行队列。** 原子写入成功后才提交内存表，
+  并发上传与 `GET /roles` 重载不再互相覆盖丢条目。
+- **编辑角色写回真实来源文件；重复 id 删除全部同 id 来源。** 不同目录名/平铺文件的角色不再
+  派生重复目录，`createOnly` 会拒绝已由其它文件声明的 id，`DELETE` 按扫描来源删除。
+- **`session-state.remove()` 先刷新磁盘再保存。** 不再用陈旧内存表覆盖其它实例或手工写入。
+- **角色库顶部展示服务端扫描 `warnings`。** 以可折叠摘要渲染重复 id、不可读文件等提醒。
+
+### Removed
+
+- 清理残留 CSS（`.ps-btn--toolbar`、`.ps-form`）、无效保存分支、未消费的
+  `available/dirty/invalid` 状态与 6 个未使用的字典键。
+
 ### Tests
 
 - 新增 `scripts/verify-entry-location.mjs`（Host 枚举 / 默认值 / volatile、客户端三种取值切换、
   拒绝写入、非法值回退、两挂载面渲染与卸载清理），并纳入 `npm test` 与 `prepublishOnly`。
+- 新增 `scripts/verify-role-sources.mjs` 与 `scripts/verify-form-save.mjs`，并扩展
+  host-binding、session-state、mascot-client、entry-location 与 Playwright 浏览器测试，
+  覆盖角色写回/重复 id 删除、保存失败 UI、弹层定位、实例 id 隔离与三入口导航。
 
 ## [0.6.0] - 2026-12-27
 

@@ -248,7 +248,7 @@ description: 温柔高效的鲸御姐，是主人的女仆
 - 一条 `/role` 斜杠命令；`exposeTool: true` 时一个 `role_probe` 工具；
 - 浏览器侧：一个设置页 section（id 固定 `persona-switcher`，`order: 15`）+ 若干 `ps-` 前缀样式（锚定在 `.dsh-panel.ps-page`，不污染宿主 UI）；
 - 输入栏另有独立的 `conversation.input.left` 条目（id `persona-switcher-picker`、order `10`），
-  及仅在打开时出现的菜单（渲染在该组件自己的 DOM 子树里，不向 `document.body` 挂 portal）。样式限于 `ps-composer-*` 且随组件卸载；不替换权限、表情或模型槽位，不改输入草稿；
+  及仅在打开时出现的菜单（通过 portal 渲染到 `document.body`，避免有内容的会话里被宿主的 `will-change: transform` 包含块错位；关闭时即卸载）。样式限于 `ps-composer-*` 且随组件卸载；不替换权限、表情或模型槽位，不改输入草稿；
 - 浏览器侧的吉祥物注册在 `shell.overlay` 插槽中（`#dsh-persona-switcher-mascot-dock` 由该槽位组件渲染，不再自建 React root 或直接挂到 `<body>`），
   它只读宿主的 `sidebarRight.mounted` 快照来知道「现在看着哪个会话」，**从不写入该服务**；
   开关、大小与动画偏好存在 `localStorage` 的 `dsh-persona-switcher:mascot-*` 下（仅本机、不上传）；

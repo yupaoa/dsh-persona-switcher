@@ -12,7 +12,8 @@ const core = new SlotCore()
 core.register({ name: 'root', children: {
   'sidebar.settings': { kind: 'single', scope: 'root' },
   'shell.overlay': { kind: 'list', scope: 'root' },
-  'conversation.input.left': { kind: 'list', scope: 'session' }
+  'conversation.input.left': { kind: 'list', scope: 'session' },
+  'plugins.bundle.config': { kind: 'keyed', scope: 'root' }
 } }, () => null)
 core.register({ name: 'conversation.input.left', id: 'meme-picker', order: 5 }, () => null)
 const disposers = []
@@ -30,7 +31,12 @@ const fixtures = window.fixtures = {
   slow: 0,
   rejected: false,
   session: 'a',
-  settingsId: null
+  settingsId: null,
+  settingsCalls: [],
+  pluginOpened: null,
+  configValue: {},
+  configFail: false,
+  configRefuse: false
 }
 window.fetch = async (url, init) => {
   if (fixtures.slow) await new Promise((resolve) => setTimeout(resolve, fixtures.slow))
@@ -62,13 +68,43 @@ const sessions = {
     return { ok: true, value: { matched: true } }
   } } })
 }
+const configSubscribers = new Set()
+const notifyConfig = () => {
+  for (const listener of [...configSubscribers]) listener()
+}
+const configWrite = async (ops) => {
+  if (fixtures.configRefuse) return false
+  if (fixtures.configFail) throw new Error('config write failed')
+  for (const op of ops) {
+    if (op.op === 'set') fixtures.configValue[op.path[0]] = op.value
+    else delete fixtures.configValue[op.path[0]]
+  }
+  notifyConfig()
+  return true
+}
 const configScope = {
-  getSnapshot: () => ({ status: 'ready', writable: true, value: {} }),
-  subscribe: () => () => {}
+  getSnapshot: () => ({ status: 'ready', writable: true, value: { ...fixtures.configValue } }),
+  subscribe: (listener) => {
+    configSubscribers.add(listener)
+    return () => configSubscribers.delete(listener)
+  },
+  mutate: (ops) => configWrite(ops),
+  set: (field, value) => configWrite([{ op: 'set', path: [field], value }])
+}
+fixtures.setConfigValue = (field, value) => {
+  fixtures.configValue[field] = value
+  notifyConfig()
 }
 const settingsRoot = ReactDOMClient.createRoot(document.querySelector('#settings'))
-function SettingsView() {
-  const entry = entries.get('settings.section')
+const pluginRoot = ReactDOMClient.createRoot(document.querySelector('#plugin'))
+function SettingsView({ entry }) {
+  const injected = entry.options.inject()
+  return h(entry.Component, {
+    ...injected,
+    useSnapshot: (select) => select(useSyncExternalStore(injected.hooks.snapshot.subscribe, injected.hooks.snapshot.getSnapshot))
+  })
+}
+function PluginView({ entry }) {
   const injected = entry.options.inject()
   return h(entry.Component, {
     ...injected,
@@ -77,9 +113,24 @@ function SettingsView() {
 }
 const actions = { openSection: (id) => {
   fixtures.settingsId = id
+  fixtures.settingsCalls.push(id)
+  const entry = entries.get('settings.section')
+  if (entry === undefined) return
   document.querySelector('#settings').hidden = false
-  settingsRoot.render(h(SettingsView))
+  settingsRoot.render(h(SettingsView, { entry }))
 } }
+fixtures.renderPlugin = () => {
+  const entry = entries.get('plugins.bundle.config')
+  pluginRoot.render(entry === undefined ? null : h(PluginView, { entry }))
+}
+fixtures.unmountPlugin = () => pluginRoot.render(null)
+fixtures.entryNames = () => [...entries.keys()]
+const pluginNavigation = {
+  openBundle: (name) => {
+    fixtures.pluginOpened = name
+    fixtures.renderPlugin()
+  }
+}
 const shellInstance = { actions }
 core.register({ name: 'sidebar.settings', store: { create: () => shellInstance }, children: {
   'settings.section': { kind: 'list', scope: 'root' },
@@ -112,7 +163,7 @@ const ctx = {
     const services = { sessions, slots, commandUi: { decorate: () => () => {} } }
     if (names.every((name) => services[name])) run({ get: (key) => services[key], effect: ctx.effect })
   },
-  get: () => undefined
+  get: (name) => (name === 'pluginNavigation' ? pluginNavigation : undefined)
 }
 window.__ModuleLoader__ = { load: ({ factory }) => {
   const deps = { react: React, 'react-dom': ReactDOM, 'react-dom/client': ReactDOMClient,
@@ -130,7 +181,10 @@ fixtures.render = (sessionId) => {
   }
   root.render(h(entry.Component, entry.options.inject(sessionId)))
 }
-fixtures.dispose = () => { root.unmount(); settingsRoot.unmount(); disposers.reverse().forEach((dispose) => dispose()) }
+fixtures.dispose = () => { root.unmount(); settingsRoot.unmount(); pluginRoot.unmount(); disposers.reverse().forEach((dispose) => dispose()) }
+fixtures.setSeatTransform = (on) => {
+  document.querySelector('#composer').classList.toggle('will-transform', on)
+}
 fixtures.slotIds = () => core.entriesOfSlot('conversation.input.left').map((entry) => entry.options.id)
 fixtures.setComposerShown = (shown) => {
   localStorage.setItem('dsh-persona-switcher:composer-shown', shown ? '1' : '0')

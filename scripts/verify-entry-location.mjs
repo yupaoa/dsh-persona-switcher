@@ -73,6 +73,7 @@ console.log('host Config: entryLocation enum, default, rejection, volatile — o
 /* ── 2. Client bundle on a fresh fake host ─────────────────────────────── */
 const react = await import('react')
 const jsxRuntime = await import('react/jsx-runtime')
+const reactDom = await import('react-dom')
 const pkgName = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).name
 const code = await readFile(join(root, 'lib', 'client.js'), 'utf8')
 
@@ -88,13 +89,20 @@ globalThis.document = { getElementById: () => null, addEventListener() {}, remov
 globalThis.fetch = async () => ({
   ok: true,
   status: 200,
-  json: async () => ({ ok: true, roles: [], roleId: null, liveRoleId: null })
+  json: async () => ({
+    ok: true,
+    roles: [],
+    warnings: ['duplicate role id "probe" was skipped'],
+    roleId: null,
+    liveRoleId: null
+  })
 })
 
 const moduleCache = new Map()
 const hostRequire = (id) => {
   if (id === 'react') return react
   if (id === 'react/jsx-runtime') return jsxRuntime
+  if (id === 'react-dom') return reactDom
   if (registrations.has(id)) {
     const factory = registrations.get(id)
     const mod = { exports: {} }
@@ -306,6 +314,8 @@ assert.match(settingsBody, /仅插件页/)
 assert.match(settingsBody, /class="ps-head"/, 'the Settings surface keeps its own header')
 assert.match(settingsBody, /顺手留颗 Star/, 'the Settings surface keeps the Star footer')
 assert.match(settingsBody, /aria-pressed="true"[^>]*>两边显示</, 'both must be the pressed option')
+assert.match(settingsBody, /class="ps-warnings"/, 'scan warnings must be rendered in the library')
+assert.match(settingsBody, /duplicate role id &quot;probe&quot; was skipped/, 'the Host warning text must reach the page')
 assert.match(settingsMarkup, /id="persona-switcher-settings-style"/, 'the Settings stylesheet keeps its id')
 assert.ok(
   settingsBody.indexOf('入口展示位置') < settingsBody.indexOf('class="ps-tabs"'),
@@ -340,6 +350,23 @@ const settingsOnlySettings = withoutStyle(renderPanel(section()))
 assert.match(settingsOnlySettings, /入口展示位置/, 'the Settings surface keeps the placement card')
 assert.match(settingsOnlySettings, /aria-pressed="true"[^>]*>仅设置页</)
 assert.match(settingsOnlySettings, /class="ps-tabs"/, 'the Settings surface keeps its panel tabs')
+
+// Both surfaces mounted in ONE React tree (the Settings overlay above the
+// Plugins page) must not share any DOM id; useId assigns each instance its own.
+await controller.setEntryLocation('both')
+const withSnapshot = (entry) => {
+  const injected = entry.inject()
+  return React.createElement(entry.component, {
+    ...injected,
+    useSnapshot: (selector) => selector(injected.hooks.snapshot.getSnapshot())
+  })
+}
+const combined = renderToStaticMarkup(
+  React.createElement(React.Fragment, null, withSnapshot(section()), withSnapshot(pluginEntry()))
+)
+const ids = [...combined.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1])
+assert.equal(ids.length, new Set(ids).size, `duplicate DOM ids across panels: ${ids.filter((id, i) => ids.indexOf(id) !== i)}`)
+assert.ok(ids.some((id) => id.includes('-tab-')), 'instance-scoped tab ids must be present')
 
 /* ── 6. Plugin unload releases every registration ──────────────────────── */
 const disposeForm = effects.get('persona-switcher: form subscription')

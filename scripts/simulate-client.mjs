@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 
 const react = await import('react')
 const jsxRuntime = await import('react/jsx-runtime')
+const reactDom = await import('react-dom')
 /** A DOM stub just wide enough to prove the plugin mounts no node of its own. */
 const fakeNode = (tag) => ({
   tagName: String(tag).toUpperCase(),
@@ -83,6 +84,7 @@ let primitivesLoads = 0
 function hostRequire(id) {
   if (id === 'react') return react
   if (id === 'react/jsx-runtime') return jsxRuntime
+  if (id === 'react-dom') return reactDom
   if (id === '@deepseek-ai/dsh-client-ui-primitives') {
     primitivesLoads += 1
     return {}
@@ -189,7 +191,7 @@ globalThis.fetch = async (url, options) => {
   fetchCalls.push({ url, options })
   const route = String(url).replace('/persona-switcher', '')
   if (route === '/roles' && (options?.method ?? 'GET') === 'GET') {
-    return { ok: true, status: 200, json: async () => ({ ok: true, roles }) }
+    return { ok: true, status: 200, json: async () => ({ ok: true, roles, warnings: ['probe warning'] }) }
   }
   if (route.startsWith('/session?session=') && (options?.method ?? 'GET') === 'GET') {
     const sessionId = decodeURIComponent(route.slice('/session?session='.length))
@@ -480,6 +482,7 @@ let state = store.getSnapshot()
 console.log('state after load:', JSON.stringify({ status: state.status, writable: state.writable, roles: state.roles?.length, exposeTool: state.exposeTool, defaultRole: state.defaultRole }))
 if (state.roles?.length !== 1) throw new Error('roles did not load')
 if (state.status !== 'ready') throw new Error('status not ready')
+if (state.warnings?.length !== 1 || state.warnings[0] !== 'probe warning') throw new Error('server warnings were dropped')
 if (state.defaultRole?.text !== '' ) throw new Error('defaultRole field not bound')
 
 // Volatile toggle through the scope: the form's scope subscription must

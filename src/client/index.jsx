@@ -1,4 +1,4 @@
-import { createElement, useEffect, useState } from 'react'
+import { createElement, useEffect, useId, useRef, useState } from 'react'
 import { Button, Switch } from './ui-controls.jsx'
 import { SettingsFormModel, settingsTextField } from './form-model.js'
 import { installMascot } from './mascot.jsx'
@@ -169,6 +169,8 @@ class PersonaSwitcherCardController {
   status = 'loading'
   error = null
   roles = []
+  /** Warnings the last role-library scan reported, verbatim from the Host. */
+  warnings = []
   editing = null
   /** `true` while the editor stages a brand-new role (id still editable). */
   editingNew = false
@@ -231,6 +233,7 @@ class PersonaSwitcherCardController {
       status: this.status,
       error: this.error,
       roles: this.roles,
+      warnings: this.warnings,
       editing: this.editing === null ? null : { ...this.editing },
       editingNew: this.editingNew,
       busy: this.busy,
@@ -312,6 +315,9 @@ class PersonaSwitcherCardController {
       // something else, and a non-array here throws inside the settings render
       // (`roles.map`) — the mascot half already guards this for the same reason.
       this.roles = Array.isArray(payload?.roles) ? payload.roles : []
+      this.warnings = Array.isArray(payload?.warnings)
+        ? payload.warnings.filter((warning) => typeof warning === 'string')
+        : []
     } catch (error) {
       if (generation !== this.generation) return
       this.status = 'error'
@@ -600,8 +606,8 @@ const initialOf = (role) => {
  * Injected once into <head>; every color resolves through the host's
  * `--dsw-alias-*` theme tokens first, with local fallbacks, so the page
  * tracks light/dark themes. Class names are `ps-` prefixed: no global rules,
- * only descendants of the page root plus two host-chrome tweaks scoped to
- * this page (`.ps-form` footer, danger buttons inside `.ps-card`).
+ * only descendants of the page root plus the danger-button tweak scoped to
+ * this page (danger buttons inside `.ps-card`).
  */
 /** Where this plugin lives; the header links out to both. */
 const REPO_URL = 'https://github.com/yupaoa/dsh-persona-switcher'
@@ -1168,6 +1174,26 @@ const STYLE_TEXT = `
   border: 1px solid rgba(229, 72, 77, 0.36);
 }
 
+/* ── Role-library scan warnings ── */
+.dsh-panel.ps-page .ps-warnings {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: var(--ps-radius-sm);
+  font-size: 12.5px;
+  line-height: 1.5;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+.dsh-panel.ps-page .ps-warnings summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.dsh-panel.ps-page .ps-warnings ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
 /* ── Editor fields ── */
 .dsh-panel.ps-page .ps-fields {
   display: flex;
@@ -1390,9 +1416,6 @@ const STYLE_TEXT = `
   .dsh-panel.ps-page .ps-btn--outline:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
   }
-  .dsh-panel.ps-page .ps-btn--toolbar:hover:not(:disabled) {
-    background: var(--dsw-alias-button-tool-bar-hover);
-  }
 }
 .dsh-panel.ps-page .ps-btn--ghost:active:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-active);
@@ -1401,9 +1424,6 @@ const STYLE_TEXT = `
   border: 0.5px solid transparent;
   background: transparent;
   box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsh-button-outline-color, var(--dsw-alias-border-l3));
-}
-.dsh-panel.ps-page .ps-btn--toolbar {
-  background: var(--dsw-alias-button-tool-bar-fill);
 }
 .dsh-panel.ps-page .ps-btn__icon {
   display: inline-flex;
@@ -1450,23 +1470,6 @@ const STYLE_TEXT = `
 }
 .dsh-panel.ps-page .ps-switch[aria-checked='true'] .ps-switch__thumb {
   transform: translateX(16px);
-}
-
-/* ── Host chrome we adopt: the form's save footer sits at the card bottom,
-   right-aligned; the failed note stays left. ── */
-.dsh-panel.ps-page .ps-form > div > div:last-child {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--ps-border-soft);
-}
-.dsh-panel.ps-page .ps-form > div > div:last-child > p {
-  margin: 0 auto 0 0;
-  font-size: 12px;
-  color: var(--ps-danger);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1584,6 +1587,7 @@ const PersonaSwitcherPanel = (props) => {
   const state = useSnapshot((value) => value)
   const {
     roles,
+    warnings,
     editing,
     busy,
     error,
@@ -1603,6 +1607,11 @@ const PersonaSwitcherPanel = (props) => {
   // The plugin-page panel body hides itself for settings-only, while the
   // placement card above stays visible so the choice can be undone there.
   const showPanel = isSettingsSurface || entryLocation !== 'settings'
+  // Each mounted panel (the Settings overlay and the Plugins page underneath
+  // can coexist) needs its own ARIA ids, or the overlay's tabs point at the
+  // background panel's elements and focus jumps out of the dialog.
+  const idPrefix = useId()
+  const tabRefs = useRef({})
 
   // These controls are client-side values another window (or another tab of
   // this page) can change behind this page's back, so they are re-read on the
@@ -1643,8 +1652,18 @@ const PersonaSwitcherPanel = (props) => {
   const onEditField = (field) => (event) => controller.patchEditing(field, event.target.value)
 
   const tabs = [
-    { value: 'general', id: 'ps-tab-general', panel: 'ps-panel-general', label: t('tabGeneral') },
-    { value: 'library', id: 'ps-tab-library', panel: 'ps-panel-library', label: t('tabLibrary') }
+    {
+      value: 'general',
+      id: `${idPrefix}-tab-general`,
+      panel: `${idPrefix}-panel-general`,
+      label: t('tabGeneral')
+    },
+    {
+      value: 'library',
+      id: `${idPrefix}-tab-library`,
+      panel: `${idPrefix}-panel-library`,
+      label: t('tabLibrary')
+    }
   ]
 
   const onTabKeyDown = (event) => {
@@ -1652,7 +1671,7 @@ const PersonaSwitcherPanel = (props) => {
     event.preventDefault()
     const next = tab === 'general' ? 'library' : 'general'
     controller.setTab(next)
-    document.getElementById(next === 'general' ? 'ps-tab-general' : 'ps-tab-library')?.focus()
+    tabRefs.current[next]?.focus()
   }
 
   const idText = editing === null ? '' : editing.id
@@ -1735,7 +1754,13 @@ const PersonaSwitcherPanel = (props) => {
     setBusySave(true)
     setSaveError('')
     try {
-      await props.save()
+      const outcome = await props.save()
+      if (outcome?.ok !== true) {
+        // The Host refused the write, the scope is read-only, or the final
+        // validation failed: keep the list open so nothing looks committed.
+        setSaveError(outcome?.error || t('saveFailed'))
+        return
+      }
       setPickedDefault(null)
       setSearch('')
       setListOpen(false)
@@ -1763,6 +1788,16 @@ const PersonaSwitcherPanel = (props) => {
         </Button>
       </div>
       <div className="ps-card__body ps-card__body--flush">
+        {warnings.length > 0 && (
+          <details className="ps-warnings">
+            <summary>{t('libraryWarnings')} ({warnings.length})</summary>
+            <ul>
+              {warnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
+            </ul>
+          </details>
+        )}
         {error !== null && (
           <p className="ps-error" role="alert">
             <span aria-hidden="true">⚠</span>
@@ -2042,6 +2077,9 @@ const PersonaSwitcherPanel = (props) => {
             className="ps-tab"
             role="tab"
             id={item.id}
+            ref={(node) => {
+              tabRefs.current[item.value] = node
+            }}
             aria-selected={tab === item.value}
             aria-controls={item.panel}
             tabIndex={tab === item.value ? 0 : -1}
@@ -2059,8 +2097,8 @@ const PersonaSwitcherPanel = (props) => {
       <div
         className="ps-panel"
         role="tabpanel"
-        id="ps-panel-general"
-        aria-labelledby="ps-tab-general"
+        id={tabs[0].panel}
+        aria-labelledby={tabs[0].id}
         hidden={tab !== 'general'}
       >
           <section className="ps-card">
@@ -2085,7 +2123,7 @@ const PersonaSwitcherPanel = (props) => {
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={busySave || !defaultDirty}
+                      disabled={busySave || state.saving || !defaultDirty}
                     onClick={saveDefaultList}
                   >
                     {busySave ? t('saving') : t('save')}
@@ -2153,10 +2191,10 @@ const PersonaSwitcherPanel = (props) => {
                 </button>
               )}
               {!state.writable && <p className="ps-defaults__note">{t('overridden')}</p>}
-              {saveError !== '' && (
+              {(saveError !== '' || state.failed) && (
                 <p className="ps-error" role="alert">
                   <span aria-hidden="true">⚠</span>
-                  <span>{saveError}</span>
+                  <span>{saveError || t('saveFailed')}</span>
                 </p>
               )}
             </div>
@@ -2231,14 +2269,14 @@ const PersonaSwitcherPanel = (props) => {
               </div>
               <div className="ps-row">
                 <div className="ps-row__text">
-                  <label className="ps-row__label" htmlFor="ps-mascot-size">
+<label className="ps-row__label" htmlFor={`${idPrefix}-mascot-size`}>
                     {t('mascotSize')}
                   </label>
                   <span className="ps-row__hint">{t('mascotSizeHint')}</span>
                 </div>
                 <div className="ps-slider">
                   <input
-                    id="ps-mascot-size"
+                    id={`${idPrefix}-mascot-size`}
                     type="range"
                     min={SIZE_MIN}
                     max={SIZE_MAX}
@@ -2248,7 +2286,7 @@ const PersonaSwitcherPanel = (props) => {
                     disabled={!mascotShown}
                     onChange={(event) => controller.setMascotSize(clampSize(event.target.value))}
                   />
-                  <output className="ps-slider__value" htmlFor="ps-mascot-size">
+                  <output className="ps-slider__value" htmlFor={`${idPrefix}-mascot-size`}>
                     {mascotSize}×
                   </output>
                 </div>
@@ -2298,8 +2336,8 @@ const PersonaSwitcherPanel = (props) => {
       <div
         className="ps-panel"
         role="tabpanel"
-        id="ps-panel-library"
-        aria-labelledby="ps-tab-library"
+        id={tabs[1].panel}
+        aria-labelledby={tabs[1].id}
         hidden={tab !== 'library'}
       >
         {editor ?? roleLibrary}
@@ -2448,7 +2486,8 @@ const zh = {
   composerPersona: '人设',
   composerAdd: '添加人设',
   composerRetry: '重试',
-  composerSettingsUnavailable: '无法打开设置，请从设置 → 人设切换 → 角色库添加人设。',
+  composerSettingsUnavailable: '无法打开设置，请手动打开 设置 → 人设切换 → 角色库。',
+  composerPluginUnavailable: '无法打开插件页，请手动打开 插件 → Persona Switcher → 角色库。',
   composerLibraryUnavailable: '角色库暂不可用，请刷新后重试。',
   roleIdExists: '这个 ID 已存在，请换一个 ID；编辑已有角色请从角色库打开。',
   nav: '人设切换',
@@ -2475,6 +2514,7 @@ const zh = {
   entryLocationPlugins: '仅插件页',
   library: '角色库',
   libraryHint: '角色保存在服务端 roles-dir 指向的目录；此处编辑立即生效。',
+  libraryWarnings: '扫描提醒',
   loading: '正在读取角色库…',
   rolesEmpty: '还没有角色',
   rolesEmptyHint: '新增第一个角色，之后就能用 /role 在会话中切换。',
@@ -2495,12 +2535,9 @@ const zh = {
   invalidPersona: '人设正文不能为空——没有正文的角色文件会被忽略。',
   save: '保存',
   cancel: '取消',
-  unavailable: '设置当前不可用',
-  readOnly: '只读',
   saveFailed: '保存失败',
   saving: '保存中…',
   overridden: '已由部署配置覆盖',
-  reset: '重置',
   composerCard: '输入框',
   composerCardHint: '控制对话输入框下方的角色入口。',
   composerShown: '开启输入框「人设」选择器',
@@ -2542,7 +2579,8 @@ const en = {
   composerPersona: 'Persona',
   composerAdd: 'Add persona',
   composerRetry: 'Retry',
-  composerSettingsUnavailable: 'Cannot open settings. Use Settings → Persona Switcher → Role library.',
+  composerSettingsUnavailable: 'Cannot open Settings. Open Settings → Persona Switcher → Role library manually.',
+  composerPluginUnavailable: 'Cannot open the Plugins page. Open Plugins → Persona Switcher → Role library manually.',
   composerLibraryUnavailable: 'Role library unavailable. Refresh and try again.',
   roleIdExists: 'This ID already exists. Choose another ID, or edit the existing role from the library.',
   nav: 'Persona Switcher',
@@ -2570,6 +2608,7 @@ const en = {
   entryLocationPlugins: 'Plugins page only',
   library: 'Role library',
   libraryHint: 'Roles live under the server roles-dir; edits apply immediately.',
+  libraryWarnings: 'Scan warnings',
   loading: 'Loading the role library…',
   rolesEmpty: 'No roles yet',
   rolesEmptyHint: 'Add the first role, then switch it per session with /role.',
@@ -2590,12 +2629,9 @@ const en = {
   invalidPersona: 'The persona body cannot be empty — a role file with no body is ignored.',
   save: 'Save',
   cancel: 'Cancel',
-  unavailable: 'Settings are unavailable right now',
-  readOnly: 'Read only',
   saveFailed: 'Save failed',
   saving: 'Saving…',
   overridden: 'Overridden by the deployment',
-  reset: 'Reset',
   composerCard: 'Composer',
   composerCardHint: 'Controls the persona entry below the conversation composer.',
   composerShown: 'Show persona picker in composer',

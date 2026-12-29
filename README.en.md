@@ -308,8 +308,8 @@ credential file.** Everything else happens only in memory.
 - Browser side: one settings-page section (id fixed as `persona-switcher`, `order: 15`) + a number
   of `ps-` prefixed styles (anchored on `.dsh-panel.ps-page`, never polluting the host UI);
 - The input bar also has a separate `conversation.input.left` entry (id `persona-switcher-picker`,
-  order `10`), plus a menu that only exists while open and renders inside the component's own
-  DOM subtree, never as a portal to `document.body`. Styles stay within `ps-composer-*` and
+  order `10`), plus a menu that only exists while open and portals to `document.body` so the
+  host's `will-change: transform` containing block cannot displace it in an active conversation. Styles stay within `ps-composer-*` and
   unmount with the component; it replaces no permission, emoji or model slot and does not change the input draft;
 - The browser side registers the mascot in the `shell.overlay` slot
   (`#dsh-persona-switcher-mascot-dock` is rendered by that slot component — no private React root

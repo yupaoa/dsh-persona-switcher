@@ -12,11 +12,12 @@ const plugin = await readFile(new URL('../lib/client.js', import.meta.url))
 const html = `<!doctype html><meta charset="utf-8"><style>
 body{font:16px system-ui;margin:24px;background:#f8fafc;color:#20242c}textarea{box-sizing:border-box;width:100%;height:100px}
 #composer{position:fixed;bottom:24px;left:24px;right:24px;border:1px solid #ddd;border-radius:20px;padding:12px;background:white}
+#composer.will-transform{will-change:transform}
 #toolbar{display:flex;align-items:center;gap:8px}#model{margin-left:auto}button{font:inherit}#settings{position:fixed;inset:24px;background:white;z-index:1000;overflow:auto;padding:24px}
 </style><h1>Persona composer regression fixture</h1>
 <div id="composer"><textarea aria-label="Draft">Unsent draft /role char003</textarea><div id="toolbar">
 <button id="permission">工作区内修改</button><button id="meme">☺</button><div id="persona"></div><button id="model">DeepSeek</button>
-</div></div><div id="settings" hidden></div>
+</div></div><div id="plugin"></div><div id="settings" hidden></div>
 <script src="/fixture.js"></script><script src="/plugin.js"></script><script>fixtures.render('a')</script>`
 const server = createServer((req, res) => {
   res.setHeader('content-type', req.url === '/' ? 'text/html; charset=utf-8' : 'application/javascript')
@@ -195,6 +196,131 @@ try {
   await other.evaluate(() => localStorage.setItem('dsh-persona-switcher:composer-shown', '1'))
   await page.waitForFunction(() => fixtures.slotIds().includes('persona-switcher-picker'))
   await other.close()
+
+  // ── Regressions from the 1229 audit ────────────────────────────────────
+  await page.setViewportSize({ width: 1100, height: 760 })
+
+  // 2. The active composer seat has will-change: transform, which makes it the
+  // containing block for fixed descendants. The popup must portal to body so
+  // its viewport coordinates stay anchored to the trigger.
+  for (const active of [false, true]) {
+    await page.evaluate((on) => fixtures.setSeatTransform(on), active)
+    await open()
+    const geometry = await page.evaluate(() => {
+      const t = document.querySelector('.ps-composer-trigger').getBoundingClientRect()
+      const p = document.querySelector('.ps-composer-popup')
+      const r = p.getBoundingClientRect()
+      return {
+        vw: innerWidth,
+        vh: innerHeight,
+        parentIsBody: p.parentElement === document.body,
+        trigger: { left: t.left, top: t.top },
+        popup: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+      }
+    })
+    const expectedLeft = Math.max(8, Math.min(geometry.trigger.left, geometry.vw - Math.min(320, geometry.vw - 16) - 8))
+    assert.equal(geometry.parentIsBody, true, 'the popup must be portaled to document.body')
+    assert.ok(
+      Math.abs(geometry.popup.left - expectedLeft) <= 1.5,
+      `active=${active}: popup left ${geometry.popup.left} should anchor to ${expectedLeft}`
+    )
+    assert.ok(
+      Math.abs(geometry.popup.bottom - (geometry.trigger.top - 8)) <= 1.5,
+      `active=${active}: popup bottom ${geometry.popup.bottom} should sit 8px above trigger ${geometry.trigger.top}`
+    )
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+  }
+  await page.evaluate(() => fixtures.setSeatTransform(false))
+
+  // 1. The default-role save must await the real write: a failure keeps the
+  // list open and shows the reason; only a landed write closes it.
+  await open()
+  await dialog.getByRole('button', { name: /添加人设/ }).click()
+  const settings = page.locator('#settings')
+  await settings.locator('.ps-field input').first().waitFor()
+  await settings.getByRole('tab', { name: '常规' }).click()
+  await settings.locator('.ps-defaults__trigger').click()
+  await settings.locator('.ps-defaults__option').filter({ hasText: '小鲸' }).click()
+  await page.evaluate(() => { fixtures.configFail = true })
+  await settings.locator('.ps-defaults__actions').getByRole('button', { name: '保存', exact: true }).click()
+  await settings.locator('.ps-error').filter({ hasText: 'config write failed' }).waitFor()
+  assert.equal(await settings.locator('.ps-defaults__search').count(), 1, 'a failed save must keep the list open')
+  assert.equal(
+    await settings.locator('.ps-defaults__actions').getByRole('button', { name: '保存', exact: true }).isEnabled(),
+    true,
+    'the save button must be usable again after the failure'
+  )
+  await page.evaluate(() => { fixtures.configFail = false })
+  await settings.locator('.ps-defaults__actions').getByRole('button', { name: '保存', exact: true }).click()
+  await settings.locator('.ps-defaults__search').waitFor({ state: 'detached' })
+  assert.equal(await page.evaluate(() => fixtures.configValue.defaultRole), 'char001')
+
+  // Prepare a preserved edit for the plugins-only navigation check.
+  await settings.getByRole('tab', { name: '角色库' }).click()
+  const editInput = settings.locator('.ps-field input').first()
+  await editInput.waitFor()
+  await editInput.fill('kept-role')
+
+  // 4. Two mounted panels must have unique ids, and arrow-key focus must stay
+  // inside the panel that received the key press.
+  await page.evaluate(() => fixtures.renderPlugin())
+  await page.waitForFunction(() => document.querySelectorAll('#plugin .ps-tabs').length === 1)
+  await page.evaluate(() => { document.querySelector('#settings').hidden = false })
+  const duplicateIds = await page.evaluate(() => {
+    const ids = [...document.querySelectorAll('[id]')].map((node) => node.id)
+    return ids.filter((id, index) => ids.indexOf(id) !== index)
+  })
+  assert.deepEqual(duplicateIds, [], 'no DOM id may repeat when both surfaces are mounted')
+  assert.equal(
+    await page.evaluate(() =>
+      [...document.querySelectorAll('input[type=range]')].every(
+        (input) => document.querySelector(`label[for="${CSS.escape(input.id)}"]`) !== null
+      )
+    ),
+    true,
+    'every range input must be labelled by its own instance'
+  )
+  await settings.getByRole('tab', { name: '常规' }).click()
+  await settings.getByRole('tab', { name: '常规' }).focus()
+  await page.keyboard.press('ArrowRight')
+  await page.waitForFunction(
+    () => document.activeElement?.textContent === '角色库' && document.querySelector('#settings').contains(document.activeElement)
+  )
+  const focusStayed = await page.evaluate(() => ({
+    insideSettings: document.querySelector('#settings').contains(document.activeElement),
+    id: document.activeElement?.id ?? '',
+    pluginTabIds: [...document.querySelectorAll('#plugin [role=tab]')].map((node) => node.id)
+  }))
+  assert.equal(focusStayed.insideSettings, true, 'arrow-key focus stayed in the settings overlay')
+  assert.equal(focusStayed.pluginTabIds.includes(focusStayed.id), false, 'focus did not jump to the background panel')
+
+  // 3. Plugins-only: 添加人设 opens the bundle page, keeps an unfinished edit,
+  // and does not call the (now unmounted) settings navigation.
+  await page.evaluate(() => {
+    document.querySelector('#settings').hidden = true
+    fixtures.setConfigValue('entryLocation', 'plugins')
+  })
+  await page.waitForFunction(() => fixtures.configValue.entryLocation === 'plugins')
+  const settingsCallsBefore = await page.evaluate(() => fixtures.settingsCalls.length)
+  await open()
+  await dialog.getByRole('button', { name: /添加人设/ }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  const pluginInput = page.locator('#plugin .ps-field input').first()
+  await pluginInput.waitFor({ state: 'visible' })
+  assert.equal(await page.evaluate(() => fixtures.pluginOpened), 'dsh-persona-switcher')
+  assert.equal(await page.evaluate(() => fixtures.settingsCalls.length), settingsCallsBefore)
+  assert.equal(await pluginInput.inputValue(), 'kept-role', 'the unfinished edit survived the navigation')
+  await page.locator('#plugin .ps-card__foot').getByRole('button', { name: '取消', exact: true }).click()
+  await page.evaluate(() => { fixtures.roles = [] })
+  await open()
+  await dialog.getByRole('button', { name: /添加人设/ }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  await pluginInput.waitFor({ state: 'visible' })
+  assert.equal(await pluginInput.inputValue(), '', 'a new role starts with a blank id')
+  assert.equal(await pluginInput.getAttribute('placeholder'), 'char001', 'an empty library suggests char001')
+  assert.equal(await page.evaluate(() => fixtures.pluginOpened), 'dsh-persona-switcher')
+
   await page.evaluate(() => fixtures.dispose())
   assert.deepEqual(await page.evaluate(() => fixtures.slotIds()), ['meme-picker'], 'unloading must leave other plugins registered')
   assert.deepEqual(errors, [])
